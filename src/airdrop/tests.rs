@@ -1,0 +1,277 @@
+use super::*;
+
+// Exercise both HTTPS endpoints over IPv6 loopback. No multicast, adapter or phone is involved.
+fn pair(accept: bool, collision: bool, fail_mark: bool) -> Result<()> {
+    let source = tempfile::tempdir()?;
+    let destination = tempfile::tempdir()?;
+    let name = "café.txt";
+    let path = source.path().join(name);
+    let received = destination.path().join(name);
+    let mut bytes = vec![0; 128 * 1024 + 1];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).unwrap();
+    std::fs::write(&path, &bytes)?;
+    if collision {
+        std::fs::write(&received, b"original")?;
+        std::fs::write(destination.path().join("café (2).txt"), b"copy")?;
+    }
+    let listener = TcpListener::bind("[::1]:0")?;
+    let SocketAddr::V6(addr) = listener.local_addr()? else { unreachable!() };
+    let (_, config) = server()?;
+    let mut asked = false;
+    let mut marked = false;
+    let (sent, saved) = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| listen(listener, config, destination.path(), || Ok(()), |peer, file| {
+            assert_eq!((peer, file), ("RustyFiles", name));
+            asked = true;
+            accept
+        }, |tmp| {
+            assert_eq!(std::fs::read(tmp)?, bytes);
+            marked = true;
+            ensure!(!fail_mark, "Cannot mark the download");
+            Ok(())
+        }));
+        let sent = send_to("[::1]:0".parse().unwrap(), || Ok(vec![addr]), &path, |peers| {
+            assert!(std::fs::rename(&path, path.with_extension("old")).is_err());
+            (peers == ["RustyFiles"]).then_some(0)
+        });
+        (sent, handle.join().unwrap())
+    });
+    assert!(asked);
+    assert_eq!(marked, accept);
+    if fail_mark {
+        assert!(sent.is_err() && saved.is_err() && !received.exists());
+    } else if collision {
+        assert!(sent?);
+        let target = destination.path().join("café (3).txt");
+        assert_eq!(saved?.as_ref(), Some(&target));
+        assert_eq!(std::fs::read(&target)?, bytes);
+        assert_eq!(std::fs::read(destination.path().join("café (2).txt"))?, b"copy");
+        assert_eq!(std::fs::read(&received)?, b"original");
+    } else if accept {
+        assert!(sent?);
+        assert_eq!(saved?.as_ref(), Some(&received));
+        assert_eq!(std::fs::read(&received)?, bytes);
+    } else {
+        assert!(sent.is_err() && saved?.is_none());
+        assert!(!received.exists());
+    }
+    assert_eq!(std::fs::read_dir(destination.path())?.count(), usize::from(accept && !fail_mark) + 2 * usize::from(collision));
+    Ok(())
+}
+
+#[test]
+fn approved_file_arrives_intact() -> Result<()> { pair(true, false, false) }
+
+#[test]
+fn decline_prevents_upload() -> Result<()> { pair(false, false, false) }
+
+#[test]
+fn never_replace_an_existing_file() -> Result<()> { pair(true, true, false) }
+
+#[test]
+fn unmarked_files_are_discarded() -> Result<()> { pair(true, false, true) }
+
+#[test]
+fn receiver_uses_the_bridge_port_only_on_the_selected_link() {
+    for index in [7, 12] {
+        let ip = "fe80::89:1aff:fe02:4567".parse().unwrap();
+        let link = SocketAddrV6::new(ip, 0, 0, index);
+        assert_eq!(receiver_address(link), SocketAddrV6::new(ip, 8770, 0, index));
+    }
+}
+
+#[test]
+fn discovery_requires_a_scoped_link() {
+    for address in ["[::1]:0", "[fe80::1234]:0", "[2001:db8::1]:0"] {
+        assert!(Discovery::on("awdl0", address.parse().unwrap()).is_err());
+    }
+}
+
+#[test]
+fn discovery_reports_a_missing_adapter_before_browsing() {
+    let link = "[fe80::89:1aff:fe02:4567%7]:0".parse().unwrap();
+    assert!(Discovery::on("awdl-rustyfiles-missing-test-interface", link).is_err());
+}
+
+#[tokio::test]
+async fn outgoing_connections_stay_on_the_selected_link() -> Result<()> {
+    let listener = TcpListener::bind("[::1]:0")?;
+    let SocketAddr::V6(peer) = listener.local_addr()? else { unreachable!() };
+    let local: SocketAddrV6 = "[::1]:0".parse()?;
+    let mut other = peer;
+    other.set_scope_id(7);
+    assert!(connect_from(local, other).await.unwrap_err().to_string().contains("different interface"));
+    // An occupied source endpoint must fail instead of falling back to the OS default.
+    let occupied = TcpListener::bind("[::1]:0")?;
+    let SocketAddr::V6(source) = occupied.local_addr()? else { unreachable!() };
+    assert!(connect_from(source, peer).await.is_err());
+    let connection = connect_from(local, peer).await?;
+    assert_eq!(connection.local_addr()?.ip(), *local.ip());
+    assert_eq!(connection.peer_addr()?, SocketAddr::V6(peer));
+    Ok(())
+}
+
+// A minimal independent wire fixture. A sender may pipeline the request and wait
+// for the reply after the archive, before sending the final zero-length HTTP chunk.
+#[test]
+fn upload_needs_the_approved_id_but_not_the_last_http_chunk() -> Result<()> {
+    const ID: &str = "56C9AA4E-66DE-4836-8150-E42D2CBA40C9";
+    let mut body = Vec::new();
+    plist::to_writer_binary(&mut body, &serde_json::json!({
+        "SenderComputerName": "Phone", "TransferID": {"id": ID}, "TransferType": {"files": {}},
+        "Files": [{"FileName":"a.txt", "FileSize":3, "FileIsDirectory":false, "FileBomPath":"./a.txt"}]
+    }))?;
+    let file = b"0707070000010003771006000005010000240000010000001451234567000000600000000003a.txt\0abc";
+    let trailer = b"0707070000000000000000000000000000000000010000000000000000000001300000000000TRAILER!!!\0";
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(file)?;
+    gzip.write_all(trailer)?;
+    let archive = gzip.finish()?;
+    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    zlib.write_all(file)?;
+    let compressed = zlib.finish()?;
+    let mut dvzip = (compressed.len() as u32).to_be_bytes().to_vec();
+    dvzip.extend_from_slice(&compressed);
+    dvzip.extend_from_slice(&(0x8000_0000 | trailer.len() as u32).to_be_bytes());
+    dvzip.extend_from_slice(trailer);
+    for (id, mime, archive) in [
+        (ID, "application/x-cpio", &archive),
+        (ID, "application/x-dvzip", &dvzip),
+        ("89F95D26-FD3F-47D4-873B-CA883EB4748E", "application/x-cpio", &archive),
+    ] {
+        let folder = tempfile::tempdir()?;
+        let listener = TcpListener::bind("[::1]:0")?;
+        let addr = listener.local_addr()?;
+        let (_, config) = server()?;
+        let path = folder.path().to_owned();
+        let receiver = std::thread::spawn(move || listen(listener, config, &path, || Ok(()), |peer, name| {
+            (peer, name) == ("Phone", "a.txt")
+        }, |_| Ok(())));
+        let client = ClientConfig::builder_with_provider(crate::tls::provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .dangerous().with_custom_certificate_verifier(Arc::new(AnyCert::new())).with_no_client_auth();
+        let client = Arc::new(client);
+        let connect = || -> Result<_> {
+            let tcp = TcpStream::connect(addr)?;
+            tcp.set_read_timeout(Some(Duration::from_secs(3)))?;
+            Ok(BufReader::new(StreamOwned::new(ClientConnection::new(client.clone(), addr.ip().into())?, tcp)))
+        };
+        let mut discovery = connect()?;
+        discovery.get_mut().write_all(b"POST /Discover HTTP/1.1\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n")?;
+        discovery.get_mut().flush()?;
+        assert_eq!(messages::receiver(&response(&mut discovery)?)?, "RustyFiles");
+        // One client leaves discovery idle. The other reuses it for the transfer.
+        let mut wire = if id == ID { connect()? } else { discovery };
+        let out = wire.get_mut();
+        write!(out, "POST /Ask HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n", body.len())?;
+        out.flush()?;
+        assert!(http::read_head(&mut wire)?.line.contains("100 Continue"));
+        let out = wire.get_mut();
+        out.write_all(&body)?;
+        write!(out, "POST /Upload HTTP/1.1\r\nContent-Type: {mime}\r\nTransferID: {id}\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+        out.flush()?;
+        let ask = http::read_head(&mut wire)?;
+        assert!(!ask.close && ask.line.contains("200 OK"));
+        control(&mut wire, &ask)?;
+        let head = http::read_head(&mut wire)?;
+        if id == ID {
+            assert!(head.line.contains("100 Continue"));
+            write!(wire.get_mut(), "{:x}\r\n", archive.len())?;
+            wire.get_mut().write_all(archive)?;
+            wire.get_mut().write_all(b"\r\n")?;
+            wire.get_mut().flush()?;
+            let ack = http::read_head(&mut wire)?;
+            assert!(ack.close && ack.line.contains("200 OK"));
+            assert_eq!(std::fs::read(receiver.join().unwrap()?.unwrap())?, b"abc");
+        } else {
+            assert!(head.line.contains("403 Forbidden"));
+            assert!(receiver.join().unwrap().is_err());
+            assert_eq!(folder.path().read_dir()?.count(), 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_selected_phone_gets_an_offer() -> Result<()> {
+    for ambiguous in [false, true] {
+        let source = tempfile::NamedTempFile::new()?.into_temp_path();
+        let mut endpoints = Vec::new();
+        let mut phones = Vec::new();
+        for _ in 0..3 {
+            let listener = TcpListener::bind("[::1]:0")?;
+            listener.set_nonblocking(true)?;
+            let SocketAddr::V6(addr) = listener.local_addr()? else { unreachable!() };
+            endpoints.push(addr);
+            phones.push((listener, server()?.1));
+        }
+        let sender = std::thread::spawn(move || send_to("[::1]:0".parse().unwrap(), || Ok(endpoints), &source, |names| {
+            assert_eq!(names, ["Phone A", if ambiguous { "phone a" } else { "Phone B" }]);
+            Some(1)
+        }));
+        let next = |index: usize| {
+            let (listener, config) = &phones[index];
+            accept(listener, config, Instant::now() + Duration::from_secs(5), &mut None, || Ok(()))
+        };
+        // One receiver declines anonymous discovery. Answer in reverse order
+        // to make sure the picker still identifies the right certificate.
+        for ix in (0..3).rev() {
+            let mut wire = next(ix)?;
+            let head = http::read_head(&mut wire)?;
+            assert_eq!(head.line, "POST /Discover HTTP/1.1");
+            assert_eq!(control(&mut wire, &head)?, messages::discover()?);
+            if ix == 1 {
+                reply(wire.get_mut(), "403 Forbidden", &[])?;
+            } else {
+                let name = if ix == 0 { "Phone A" } else if ambiguous { "phone a" } else { "Phone B" };
+                let mut data = Vec::new();
+                plist::to_writer_binary(&mut data, &serde_json::json!({"ReceiverComputerName": name}))?;
+                reply(wire.get_mut(), "200 OK", &data)?;
+            }
+        }
+        if ambiguous {
+            assert!(sender.join().unwrap().unwrap_err().to_string().contains("same name"));
+        } else {
+            let mut wire = next(2)?;
+            let head = http::read_head(&mut wire)?;
+            assert_eq!(head.line, "POST /Ask HTTP/1.1");
+            assert!(messages::offer(&control(&mut wire, &head)?).is_ok());
+            reply(wire.get_mut(), "403 Forbidden", &[])?;
+            assert!(sender.join().unwrap().unwrap_err().to_string().contains("declined"));
+        }
+        for (listener, _) in phones {
+            assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn decline_or_a_changed_receiver_stops_before_the_name_is_sent() -> Result<()> {
+    for approve in [false, true] {
+        let source = tempfile::NamedTempFile::new()?.into_temp_path();
+        let listener = TcpListener::bind("[::1]:0")?;
+        listener.set_nonblocking(true)?;
+        let SocketAddr::V6(addr) = listener.local_addr()? else { unreachable!() };
+        let sender = std::thread::spawn(move || send_to("[::1]:0".parse().unwrap(), || Ok(vec![addr]), &source, |_| approve.then_some(0)));
+        let next = || -> Result<_> {
+            accept(&listener, &server()?.1, Instant::now() + Duration::from_secs(5), &mut None, || Ok(()))
+        };
+        let mut discovery = next()?;
+        let head = http::read_head(&mut discovery)?;
+        assert_eq!(head.line, "POST /Discover HTTP/1.1");
+        assert_eq!(control(&mut discovery, &head)?, messages::discover()?);
+        reply(discovery.get_mut(), "200 OK", &messages::reply()?)?;
+        drop(discovery);
+        if approve {
+            // Same address, different TLS identity. No Ask can be sent on the second connection.
+            let mut other = next()?;
+            assert!(!matches!(other.read(&mut [0]), Ok(1)));
+            assert!(sender.join().unwrap().unwrap_err().to_string().contains("device changed"));
+        } else {
+            drop(listener);
+            assert!(!sender.join().unwrap()?);
+        }
+    }
+    Ok(())
+}
