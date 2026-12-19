@@ -241,6 +241,13 @@ fn upload_needs_the_approved_id_but_not_the_last_http_chunk() -> Result<()> {
             wire.get_mut().flush()?;
             let ack = http::read_head(&mut wire)?;
             assert!(ack.close && ack.line.contains("200 OK"));
+            if mime == "application/x-dvzip" {
+                wire.get_mut().write_all(b"0\r\n\r\n")?;
+            }
+            wire.get_mut().conn.send_close_notify();
+            wire.get_mut().flush()?;
+            wire.get_mut().sock.shutdown(Shutdown::Write)?;
+            assert!(wire.fill_buf()?.is_empty());
             assert_eq!(std::fs::read(receiver.join().unwrap()?.unwrap())?, b"abc");
         } else {
             assert!(head.line.contains("403 Forbidden"));

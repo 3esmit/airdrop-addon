@@ -9,7 +9,7 @@ mod http;
 mod messages;
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, SocketAddr, SocketAddrV6, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, SocketAddrV6, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -331,6 +331,26 @@ fn respond(out: &mut impl Write, status: &str, body: &[u8], keep_alive: bool) ->
 
 type RequestStream = BufReader<StreamOwned<ServerConnection, Incoming>>;
 
+fn acknowledge_upload(input: &mut RequestStream) {
+    let stream = input.get_mut();
+    let result = (|| -> Result<()> {
+        reply(stream, "200 OK", &[])?;
+        stream.conn.send_close_notify();
+        stream.flush()?;
+        stream.sock.0.shutdown(Shutdown::Write)?;
+
+        // Windows can reset the connection if we close with the final HTTP
+        // chunk unread. Some iPhones only send it after receiving this reply.
+        // The archive is already saved, so discard trailing bytes with a bound.
+        stream.sock.1 = Some(Instant::now() + Duration::from_secs(1));
+        let _ = std::io::copy(&mut (&mut stream.sock).take(64 * 1024), &mut std::io::sink());
+        Ok(())
+    })();
+    if let Err(error) = result {
+        log::warn!("AirDrop saved, sender acknowledgement failed: {error}");
+    }
+}
+
 fn accept(
     listener: &TcpListener, config: &Arc<ServerConfig>, deadline: Instant,
     idle: &mut Option<RequestStream>, mut announce: impl FnMut() -> Result<()>,
@@ -472,9 +492,7 @@ fn listen_until(
             };
             ensure!(left == 0, "AirDrop upload length does not match the archive");
             let path = batch::publish(&stage, folder)?;
-            if let Err(error) = reply(input.get_mut(), "200 OK", &[]) {
-                log::warn!("AirDrop batch saved, sender acknowledgement failed: {error}");
-            }
+            acknowledge_upload(&mut input);
             return Ok(Some(path));
         }
         let mut tmp = tempfile::NamedTempFile::new_in(folder)?;
@@ -510,9 +528,7 @@ fn listen_until(
                 Err(e) => return Err(e.error.into()),
             }
         }
-        if let Err(e) = reply(input.get_mut(), "200 OK", &[]) {
-            log::warn!("AirDrop file saved, sender acknowledgement failed: {e}");
-        }
+        acknowledge_upload(&mut input);
         log::info!("AirDrop file saved");
         return Ok(Some(path));
     }
