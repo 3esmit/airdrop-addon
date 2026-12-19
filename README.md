@@ -10,10 +10,10 @@ Send and receive files and folders using the built-in AirDrop picker on an iPhon
 
 ## RustyFiles preview
 
-1. Use the `feature/airdrop-addon` build from the [RustyFiles fork](https://github.com/3esmit/rustyfiles/tree/feature/airdrop-addon).
+1. Use the `feature/airdrop-receive-policies` build from the [RustyFiles fork](https://github.com/3esmit/rustyfiles/tree/feature/airdrop-receive-policies).
 2. Build and package from this repository, or download the ZIP and the preview manifest from the release. Use the local manifest for local package testing and the release manifest for download testing.
 3. Start a separate RustyFiles profile with `RUSTYFILES_CONFIG_DIR`, `RUSTYFILES_MULTI_INSTANCE=1` and `RUSTYFILES_ADDONS_MANIFEST` pointing to the preview manifest. Install **AirDrop** in **Settings → Add-ons** and enable **Show AirDrop commands (experimental)** in **Settings → Context menu**.
-4. With the bridge ready, right-click a single local file and choose **Send via AirDrop (preview)…**, or right-click empty space in a local folder and choose **Receive via AirDrop (preview)…**. Opening a menu only checks the local interface and installed add-on.
+4. With the bridge ready, select local files or folders and choose **Send via AirDrop (preview)…**, or right-click empty space in a local folder and choose **Receive via AirDrop (preview)…**. Opening a menu checks the local interface and installed add-on.
 5. Unlock the iPhone and choose **Everyone for 10 Minutes**. For iPhone → Windows, select **RustyFiles** in the iPhone's Share → AirDrop picker and accept the file on Windows.
 
 The 0.2 preview supports files and folders, with up to 64 selected roots and 512 MiB of file data per transfer. A group is saved together in a new folder. The application marks received files as downloaded and gives duplicate destinations a new name. The app displays its controls in English, Portuguese and Turkish. Native dialogs use the Windows system theme.
@@ -28,13 +28,13 @@ Open **AirDrop settings** in the add-on to choose the receive folder, see transf
 
 **Native Apple Contacts Only is unavailable.** Local fingerprint trust applies to authenticated peers. It does not authorize an Apple Account or match Apple contacts.
 
-On the [receive policies branch](https://github.com/3esmit/rustyfiles/tree/feature/airdrop-receive-policies), the dock's AirDrop controls can also open and stop the explicit Everyone session when RustyFiles runs as the replacement shell. The existing AWDL provider is still required. The current dedicated MT7925 driver does not give that card a simultaneous router connection.
+On the [receive policies branch](https://github.com/3esmit/rustyfiles/tree/feature/airdrop-receive-policies), the dock's AirDrop controls can also open and stop the explicit Everyone session when RustyFiles runs as the replacement shell. An active AWDL link is required.
 
 ## Wi-Fi and AirDrop in the dock
 
-On RustyFiles' [dock integration branch](https://github.com/3esmit/rustyfiles/tree/feature/airdrop-wifi-controls), enable **Show AirDrop in dock network controls (experimental)** in **Settings → Dock and shell → Right island**. Open the dock's network controls. **Open AirDrop** is in the expanded Wi-Fi panel, or in Network if the Wi-Fi panel is unavailable. The row reports whether the AWDL link is ready and opens the installed add-on. Wi-Fi can be scanned, connected and disconnected from the same Control Centre using Windows' existing Wi-Fi controls.
+On RustyFiles' [receive policies branch](https://github.com/3esmit/rustyfiles/tree/feature/airdrop-receive-policies), enable **Show AirDrop in dock network controls (experimental)** in **Settings → Dock and shell → Right island**. Open the dock's network controls. **Open AirDrop** is in the expanded Wi-Fi panel, or in Network if the Wi-Fi panel is unavailable. The row reports whether the AWDL link is ready and opens the installed add-on. The same Control Centre uses Windows' Wi-Fi controls to list networks and manage connections.
 
-For simultaneous use, keep a separate Windows-managed Wi-Fi adapter connected while the dedicated MT7925 runs the AWDL bridge. The current MT7925 bridge cannot join a router on that same card. The add-on and dock read link status independently of the connection Windows uses for internet access.
+With the dedicated MT7925 driver, simultaneous use requires a second adapter for ordinary Wi-Fi. The experimental managed MT7925 driver has a separate [dock controller](https://github.com/3esmit/awdl-windows/blob/experiment/mt7925-managed-station/docs/session.md#open-the-dock-controls) for a lab trial on one card. It adds **Start AirDrop link** and **Stop AirDrop link** in the replacement shell. The controller leaves the Wi-Fi watcher running when AirDrop stops. Same-card transfers with the managed driver still need a hardware test.
 
 ## Build and test
 
