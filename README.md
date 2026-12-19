@@ -18,6 +18,12 @@ Send and receive one file using the built-in AirDrop picker on an iPhone and an 
 
 This preview handles one regular file up to 512 MiB. Receiving advertises the PC for up to 60 seconds while waiting for an offer. Device names are unverified. Only accept expected offers. The application marks received files as downloaded and gives duplicates a new name. Contacts Only, folders and batches are outside this preview. The app displays its controls in English, Portuguese and Turkish. Native dialogs use the Windows system theme.
 
+## Wi-Fi and AirDrop in the dock
+
+On RustyFiles' [dock integration branch](https://github.com/3esmit/rustyfiles/tree/feature/airdrop-wifi-controls), enable **Show AirDrop in dock network controls (experimental)** in **Settings → Dock and shell → Right island**. Open the dock's network controls. **Open AirDrop** is in the expanded Wi-Fi panel, or in Network if the Wi-Fi panel is unavailable. The row reports whether the AWDL link is ready and opens the installed add-on. Wi-Fi can be scanned, connected and disconnected from the same Control Centre using Windows' existing Wi-Fi controls.
+
+For simultaneous use, keep a separate Windows-managed Wi-Fi adapter connected while the dedicated MT7925 runs the AWDL bridge. The current MT7925 bridge cannot join a router on that same card. The add-on and dock read link status independently of the connection Windows uses for internet access.
+
 ## Build and test
 
 Run from the repository root on Windows with the MSVC build tools and Rust 1.100.0.
