@@ -30,7 +30,7 @@ enum Action {
     Send(PathBuf),
     SendMany(Vec<PathBuf>),
     Receive(PathBuf),
-    ReceiveTrusted(PathBuf),
+    ReceiveTrusted,
     AutoReceive,
     Preferences,
 }
@@ -60,6 +60,7 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<(Action, Langua
                 };
             }
             Some("--receive-everyone") if action == Action::Open => action = Action::AutoReceive,
+            Some("--receive-trusted") if action == Action::Open => action = Action::ReceiveTrusted,
             Some("--preferences") if action == Action::Open => action = Action::Preferences,
             Some("--shell-owner") if owner.is_none() => {
                 let arg = args.next().context("Missing shell process ID.")?;
@@ -137,7 +138,7 @@ fn open_ui(lang: Language, link: Option<&awdl::Link>) -> Result<Action> {
         Some((0, _)) => rfd::FileDialog::new().pick_files().map_or(Action::Open, Action::SendMany),
         Some((1, _)) => rfd::FileDialog::new().pick_folder().map_or(Action::Open, Action::Send),
         Some((2, _)) => choose_destination(&profile::Profile::load()?).map_or(Action::Open, Action::Receive),
-        Some((3, _)) => choose_destination(&profile::Profile::load()?).map_or(Action::Open, Action::ReceiveTrusted),
+        Some((3, _)) => Action::ReceiveTrusted,
         Some((4, _)) => Action::AutoReceive,
         Some((5, _)) => Action::Preferences,
         _ => Action::Open,
@@ -199,7 +200,6 @@ fn transfer(link: awdl::Link, action: Action, shell_owner: Option<u32>, events: 
         Action::Send(file) => (vec![file], true, Policy::Ask),
         Action::SendMany(files) => (files, true, Policy::Ask),
         Action::Receive(folder) => (vec![folder], false, Policy::Ask),
-        Action::ReceiveTrusted(folder) => (vec![folder], false, Policy::Trusted),
         _ => return Ok(None),
     };
     let mut profile = profile::Profile::load()?;
@@ -233,8 +233,7 @@ fn transfer(link: awdl::Link, action: Action, shell_owner: Option<u32>, events: 
         let mut saved = None;
         let owner = shell_owner.map(receive_status::Owner::open).transpose()?;
         let keep_open = || owner.as_ref().is_none_or(|owner| owner.running());
-        let authenticate_senders = policy == Policy::Trusted;
-        let session = airdrop::Receiver { identity: &identity, window: &timer, authenticate_senders, repeat: false, keep_open: &keep_open };
+        let session = airdrop::Receiver { identity: &identity, window: &timer, authenticate_senders: false, repeat: false, keep_open: &keep_open };
         airdrop::receive(&link.alias, link.address, &path, session,
             |peer, name, fingerprint| {
                 let live = timer.active(Instant::now(), receive_policy::windows_unlocked()) && link.is_current();
@@ -256,7 +255,7 @@ fn perform(lang: Language, link: awdl::Link, action: Action, shell_owner: Option
     let t = |en, pt, tr| lang.text(en, pt, tr);
     let (send, destination) = match &action {
         Action::Send(_) | Action::SendMany(_) => (true, None),
-        Action::Receive(path) | Action::ReceiveTrusted(path) => (false, Some(path.clone())),
+        Action::Receive(path) => (false, Some(path.clone())),
         _ => return Ok(()),
     };
     let waiting = if send {
@@ -314,10 +313,10 @@ fn run(action: Action, lang: Language, shell_owner: Option<u32>) -> Result<()> {
     if links.is_empty() {
         if open_ui(lang, None)? == Action::Preferences { return preferences(lang); }
     } else if let Some(link) = choose_link(lang, links)? {
-        if action == Action::AutoReceive {
-            automatic_receive(lang, link, shell_owner)?;
-        } else {
-            perform(lang, link, action, shell_owner)?;
+        match action {
+            Action::AutoReceive => automatic_receive(lang, link, shell_owner, receive_policy::Policy::Everyone)?,
+            Action::ReceiveTrusted => automatic_receive(lang, link, shell_owner, receive_policy::Policy::Trusted)?,
+            _ => perform(lang, link, action, shell_owner)?,
         }
     }
     Ok(())
@@ -360,6 +359,15 @@ mod tests {
         for args in [vec!["--send", "notes.txt"], vec!["--send", r"C:\notes.txt", "--receive", r"C:\Inbox"]] {
             assert!(arguments(args.into_iter().map(OsString::from)).is_err());
         }
+    }
+
+    #[test]
+    fn trusted_receiving_is_an_explicit_action() -> Result<()> {
+        let (action, _, owner) = arguments(["--receive-trusted", "--shell-owner", "4294967295"].into_iter().map(OsString::from))?;
+        assert_eq!(action, Action::ReceiveTrusted);
+        assert_eq!(owner, Some(u32::MAX));
+        assert!(arguments(["--receive-trusted", "--receive-everyone"].into_iter().map(OsString::from)).is_err());
+        Ok(())
     }
 
     #[test]

@@ -1,7 +1,8 @@
+use std::cell::{Cell, RefCell};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -124,58 +125,117 @@ fn trust(profile: &mut Profile, lang: Language) -> Result<()> {
     }
 }
 
-pub(crate) fn automatic_receive(lang: Language, link: awdl::Link, shell_owner: Option<u32>) -> Result<()> {
+enum ReceiveEvent {
+    Offer { peer: String, name: String, deadline: Instant, reply: mpsc::Sender<bool> },
+    Finished(usize, Result<()>),
+}
+
+pub(crate) fn automatic_receive(lang: Language, link: awdl::Link, shell_owner: Option<u32>, policy: Policy) -> Result<()> {
     let t = |en, pt, tr| lang.text(en, pt, tr);
     let mut profile = Profile::load()?;
     let Some(folder) = choose_destination(&profile) else { return Ok(()) };
     let folder = validate(&folder, false)?;
-    let detail = format!("{}\n\n{}", t(
+    let trusted = policy == Policy::Trusted;
+    let explanation = if trusted { t(
+        "Verified trusted devices can send to this folder without a prompt. AirDrop asks before saving offers from other devices.",
+        "Dispositivos confiáveis verificados podem enviar para esta pasta sem confirmação. O AirDrop pede confirmação para outros dispositivos.",
+        "Doğrulanmış güvenilir aygıtlar bu klasöre onaysız gönderebilir. AirDrop diğer aygıtlar için onay ister.",
+    ) } else { t(
         "Anyone nearby can send files to this folder without a prompt. Receiving stops after 10 minutes or when you choose Stop.",
         "Qualquer pessoa por perto poderá enviar arquivos a esta pasta sem confirmação. O recebimento termina em 10 minutos ou ao escolher Parar.",
         "Yakındaki herkes onay olmadan bu klasöre dosya gönderebilir. Alma 10 dakika sonra veya Durdur’u seçtiğinizde biter.",
-    ), folder.display());
-    let title = t("Auto-accept Everyone for 10 minutes", "Aceitar de todos por 10 minutos", "Herkesi 10 dakika otomatik kabul et");
+    ) };
+    let detail = format!("{explanation}\n\n{}", folder.display());
+    let title = if trusted { t("Always accept trusted devices", "Aceitar sempre de dispositivos confiáveis", "Güvenilen aygıtları otomatik kabul et") }
+        else { t("Auto-accept Everyone for 10 minutes", "Aceitar de todos por 10 minutos", "Herkesi 10 dakika otomatik kabul et") };
     if dialog::ask(Dialog { heading: title, detail: &detail, buttons: &[t("Start auto-accept", "Iniciar recebimento automático", "Otomatik almayı başlat")], choices: &[] })?.is_none() {
         return Ok(());
     }
     ensure!(receive_policy::windows_unlocked(), "Windows must be unlocked to start AirDrop auto-accept");
+    ensure!(link.is_current(), "The AirDrop link changed. Reopen AirDrop.");
     let identity = profile.identity()?;
-    let timer = Arc::new(Window::new(Instant::now(), EVERYONE_WINDOW));
+    let timer = Arc::new(if trusted { Window::until_stopped() } else { Window::new(Instant::now(), EVERYONE_WINDOW) });
     let status_file = crate::receive_status::StatusFile::publish(&crate::profile::directory()?, timer.end())?;
     let worker_timer = Arc::clone(&timer);
-    let (done, result) = mpsc::channel();
+    let (events, inbox) = mpsc::channel();
     let status = format!("{}\n{}", t("Saving received files to", "Salvando arquivos recebidos em", "Alınan dosyaların kaydedileceği klasör"), folder.display());
     std::thread::Builder::new().name("airdrop-auto-receive".into()).spawn(move || {
         let mut count = 0usize;
         let received = (|| {
             let owner = shell_owner.map(crate::receive_status::Owner::open).transpose()?;
-            let keep_open = || !status_file.stop_requested() && owner.as_ref().is_none_or(|owner| owner.running());
-            let session = airdrop::Receiver { identity: &identity, window: &worker_timer, authenticate_senders: false,
+            let profile = RefCell::new(profile);
+            let next_link_check = Cell::new(Instant::now());
+            let keep_open = || {
+                if status_file.stop_requested() || owner.as_ref().is_some_and(|owner| !owner.running()) {
+                    return false;
+                }
+                let now = Instant::now();
+                if now < next_link_check.get() { return true; }
+                next_link_check.set(now + Duration::from_secs(1));
+                link.is_current()
+            };
+            let active = || worker_timer.active(Instant::now(), receive_policy::windows_unlocked() && keep_open());
+            let session = airdrop::Receiver { identity: &identity, window: &worker_timer, authenticate_senders: trusted,
                 repeat: true, keep_open: &keep_open };
             airdrop::receive(&link.alias, link.address, &folder, session,
-            |_, _, _| {
-                let current = worker_timer.active(Instant::now(), receive_policy::windows_unlocked()) && link.is_current();
-                receive_policy::decide(Policy::Everyone, current, false) == Decision::Accept
+            |peer, name, fingerprint| {
+                let current = active() && link.is_current();
+                match receive_policy::decide(policy, current, profile.borrow().trusted(fingerprint)) {
+                    Decision::Accept => true,
+                    Decision::Deny => false,
+                    Decision::Ask => {
+                        let (reply, answer) = mpsc::channel();
+                        let deadline = Instant::now() + Duration::from_secs(60);
+                        let offer = ReceiveEvent::Offer { peer: peer.to_owned(), name: name.to_owned(), deadline, reply };
+                        if events.send(offer).is_err() { return false; }
+                        while Instant::now() < deadline && active() {
+                            match answer.recv_timeout(Duration::from_millis(100)) {
+                                Ok(accepted) => return accepted && Instant::now() < deadline && active() && link.is_current(),
+                                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            }
+                        }
+                        false
+                    }
+                }
             }, mark_download, |file| {
                 count += 1;
+                let mut profile = profile.borrow_mut();
                 profile.remember(file);
                 if let Err(error) = profile.save() { log::warn!("Could not record AirDrop history: {error}"); }
                 Ok(())
             })
         })();
         drop(status_file);
-        let _ = done.send((count, received));
+        let _ = events.send(ReceiveEvent::Finished(count, received));
     })?;
-    let waiting = dialog::wait_countdown(title, &status, &result, timer.end(), t("Stop", "Parar", "Durdur"));
+    let waiting = (|| -> Result<_> {
+        loop {
+            match dialog::wait_receiving(title, &status, &inbox, timer.end(), t("Stop", "Parar", "Durdur"))? {
+                Wait::Ready(ReceiveEvent::Offer { peer, name, deadline, reply }) => {
+                    let heading = t("Accept this AirDrop offer?", "Aceitar esta oferta do AirDrop?", "AirDrop teklifi kabul edilsin mi?");
+                    let label = t("Device names are unverified.", "Os nomes dos dispositivos não foram verificados.", "Aygıt adları doğrulanmadı.");
+                    let detail = format!("{label}\n\n{peer}\n{name}\n\n{status}");
+                    let cancelled = || timer.stopped();
+                    let accepted = dialog::ask_while(Dialog { heading, detail: &detail,
+                        buttons: &[t("Accept", "Aceitar", "Kabul et")], choices: &[] }, Some(deadline), Some(&cancelled))?.is_some();
+                    let _ = reply.send(accepted);
+                }
+                event => return Ok(event),
+            }
+        }
+    })();
     // Close admission even if creating the native dialog failed.
     timer.stop();
-    let finished = match waiting? {
-        Wait::Cancelled => dialog::wait(t("Stopping AirDrop", "Encerrando o AirDrop", "AirDrop durduruluyor"), "", &result, false)?,
-        finished => finished,
-    };
-    let Wait::Ready((count, received)) = finished else { bail!("The AirDrop worker stopped."); };
+    let mut finished = waiting?;
+    // An offer can be queued just as the dialog's Stop button is clicked.
+    while matches!(finished, Wait::Cancelled | Wait::Ready(ReceiveEvent::Offer { .. })) {
+        drop(finished);
+        finished = dialog::wait(t("Stopping AirDrop", "Encerrando o AirDrop", "AirDrop durduruluyor"), "", &inbox, false)?;
+    }
+    let Wait::Ready(ReceiveEvent::Finished(count, received)) = finished else { bail!("The AirDrop worker stopped."); };
     let heading = t("Auto-accept ended", "Recebimento automático encerrado", "Otomatik alma sona erdi");
-    let detail = format!("{}  {count}", t("Files received", "Arquivos recebidos", "Alınan dosya sayısı"));
+    let detail = format!("{}  {count}", t("Transfers received", "Transferências recebidas", "Alınan aktarım sayısı"));
     if count != 0 || received.is_ok() {
         dialog::ask(Dialog { heading, detail: &detail, buttons: &[], choices: &[] })?;
     }

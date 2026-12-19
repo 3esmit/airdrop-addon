@@ -27,6 +27,7 @@ struct Callback<'a, T> {
     cancellable: bool,
     has_choices: bool,
     deadline: Option<Instant>,
+    cancelled: Option<&'a dyn Fn() -> bool>,
     countdown: Option<(Instant, u64, &'a str)>,
     stop: Option<&'a str>,
 }
@@ -55,7 +56,8 @@ unsafe extern "system" fn callback<T>(
         }
         TDN_RADIO_BUTTON_CLICKED => send(TDM_ENABLE_BUTTON, FIRST as usize, 1),
         TDN_TIMER => {
-            if state.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            if state.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                || state.cancelled.is_some_and(|cancelled| cancelled()) {
                 send(TDM_CLICK_BUTTON, DISMISS as usize, 0);
                 return HRESULT(0);
             }
@@ -114,7 +116,7 @@ fn show<T>(dialog: Dialog<'_>, state: &mut Callback<'_, T>) -> windows::core::Re
     let mut flags = TDF_SIZE_TO_CONTENT;
     if state.cancellable { flags |= TDF_ALLOW_DIALOG_CANCELLATION; }
     if state.has_choices { flags |= TDF_NO_DEFAULT_RADIO_BUTTON; }
-    if state.waiting.is_some() || state.deadline.is_some() { flags |= TDF_CALLBACK_TIMER; }
+    if state.waiting.is_some() || state.deadline.is_some() || state.cancelled.is_some() { flags |= TDF_CALLBACK_TIMER; }
     if state.waiting.is_some() { flags |= TDF_SHOW_MARQUEE_PROGRESS_BAR; }
 
     let config = TASKDIALOGCONFIG {
@@ -143,22 +145,30 @@ pub fn ask(dialog: Dialog<'_>) -> windows::core::Result<Option<(usize, Option<us
 }
 
 pub fn ask_until(dialog: Dialog<'_>, deadline: Option<Instant>) -> windows::core::Result<Option<(usize, Option<usize>)>> {
-    let mut state = Callback::<()> { waiting: None, result: None, cancellable: true, has_choices: !dialog.choices.is_empty(), deadline, countdown: None, stop: None };
+    ask_while(dialog, deadline, None)
+}
+
+pub(crate) fn ask_while(
+    dialog: Dialog<'_>, deadline: Option<Instant>, cancelled: Option<&dyn Fn() -> bool>,
+) -> windows::core::Result<Option<(usize, Option<usize>)>> {
+    let mut state = Callback::<()> { waiting: None, result: None, cancellable: true, has_choices: !dialog.choices.is_empty(),
+        deadline, cancelled, countdown: None, stop: None };
     let (button, radio) = show(dialog, &mut state)?;
     Ok((button >= FIRST).then(|| ((button - FIRST) as usize, (radio >= FIRST).then(|| (radio - FIRST) as usize))))
 }
 
 pub fn wait<T>(heading: &str, detail: &str, receiver: &Receiver<T>, cancellable: bool) -> windows::core::Result<Wait<T>> {
-    let mut state = Callback { waiting: Some(receiver), result: None, cancellable, has_choices: false, deadline: None, countdown: None, stop: None };
+    let mut state = Callback { waiting: Some(receiver), result: None, cancellable, has_choices: false,
+        deadline: None, cancelled: None, countdown: None, stop: None };
     show(Dialog { heading, detail, buttons: &[], choices: &[] }, &mut state)?;
     Ok(state.result.unwrap_or(Wait::Cancelled))
 }
 
-pub(crate) fn wait_countdown<T>(
-    heading: &str, detail: &str, receiver: &Receiver<T>, end: Instant, stop: &str,
+pub(crate) fn wait_receiving<T>(
+    heading: &str, detail: &str, receiver: &Receiver<T>, end: Option<Instant>, stop: &str,
 ) -> windows::core::Result<Wait<T>> {
     let mut state = Callback { waiting: Some(receiver), result: None, cancellable: true, has_choices: false,
-        deadline: None, countdown: Some((end, u64::MAX, detail)), stop: Some(stop) };
+        deadline: None, cancelled: None, countdown: end.map(|end| (end, u64::MAX, detail)), stop: Some(stop) };
     show(Dialog { heading, detail, buttons: &[], choices: &[] }, &mut state)?;
     Ok(state.result.unwrap_or(Wait::Cancelled))
 }

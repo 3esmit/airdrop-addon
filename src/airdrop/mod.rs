@@ -352,10 +352,10 @@ fn acknowledge_upload(input: &mut RequestStream) {
 }
 
 fn accept(
-    listener: &TcpListener, config: &Arc<ServerConfig>, deadline: Instant,
+    listener: &TcpListener, config: &Arc<ServerConfig>, deadline: Option<Instant>,
     idle: &mut Option<RequestStream>, mut announce: impl FnMut() -> Result<()>,
 ) -> Result<RequestStream> {
-    while Instant::now() < deadline {
+    while deadline.is_none_or(|end| Instant::now() < end) {
         announce()?;
         // A sender can reuse discovery for Ask or leave it idle while opening a
         // new connection. Keep at most one idle session and never wait on it.
@@ -375,7 +375,10 @@ fn accept(
                 tcp.set_nonblocking(false)?;
                 socket(&tcp)?;
                 let tls = ServerConnection::new(config.clone())?;
-                return Ok(BufReader::new(StreamOwned::new(tls, Incoming(tcp, Some(deadline)))));
+                // Even a receiver without a session deadline bounds the pre-offer request.
+                let end = Instant::now() + WAIT;
+                let end = deadline.map_or(end, |session_end| session_end.min(end));
+                return Ok(BufReader::new(StreamOwned::new(tls, Incoming(tcp, Some(end)))));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => return Err(e.into()),
@@ -389,12 +392,12 @@ fn listen(
     listener: TcpListener, config: Arc<ServerConfig>, folder: &Path, announce: impl FnMut() -> Result<()>,
     confirm: impl FnOnce(&str, &str) -> bool, mark: impl Fn(&Path) -> Result<()>,
 ) -> Result<Option<PathBuf>> {
-    listen_until(&listener, config, folder, Instant::now() + WAIT, || true, announce,
+    listen_until(&listener, config, folder, Some(Instant::now() + WAIT), || true, announce,
         |device, file, _| confirm(device, file), mark)
 }
 
 fn listen_until(
-    listener: &TcpListener, config: Arc<ServerConfig>, folder: &Path, deadline: Instant,
+    listener: &TcpListener, config: Arc<ServerConfig>, folder: &Path, deadline: Option<Instant>,
     active: impl Fn() -> bool, mut announce: impl FnMut() -> Result<()>,
     confirm: impl FnOnce(&str, &str, Option<&str>) -> bool, mark: impl Fn(&Path) -> Result<()>,
 ) -> Result<Option<PathBuf>> {
@@ -446,7 +449,7 @@ fn listen_until(
             reply(input.get_mut(), "400 Bad Request", &[])?;
             continue;
         };
-        ensure!(Instant::now() < deadline, "AirDrop timed out");
+        ensure!(deadline.is_none_or(|end| Instant::now() < end), "AirDrop timed out");
         drop(idle);
         log::info!("AirDrop file offered");
         let fingerprint = input.get_ref().conn.peer_certificates()

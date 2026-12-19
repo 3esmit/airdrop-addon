@@ -18,7 +18,7 @@ fn grouped_files_arrive_and_offer_carries_the_authenticated_sender_identity() ->
     let (_, config) = server_for(&Identity::generate()?, true)?;
     std::thread::scope(|scope| -> Result<()> {
         let receive = scope.spawn(|| listen_until(&listener, config, destination.path(),
-            Instant::now() + Duration::from_secs(10), || true, || Ok(()),
+            Some(Instant::now() + Duration::from_secs(10)), || true, || Ok(()),
             |_, _, fingerprint| fingerprint == Some(expected.as_str()), |_| Ok(())));
         assert!(send_with(
             SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
@@ -28,6 +28,49 @@ fn grouped_files_arrive_and_offer_carries_the_authenticated_sender_identity() ->
         let saved = receive.join().unwrap()?.context("group was not received")?;
         assert_eq!(std::fs::read(saved.join("note.txt"))?, b"note");
         assert_eq!(std::fs::read(saved.join("férias/photo.txt"))?, b"photo");
+        Ok(())
+    })
+}
+
+#[test]
+fn an_untimed_listener_can_receive_twice_from_the_same_enrolled_identity() -> Result<()> {
+    use crate::receive_policy::{Decision, Policy, decide};
+
+    let source = tempfile::tempdir()?;
+    let target = tempfile::tempdir()?;
+    let path = source.path().join("trusted.txt");
+    std::fs::write(&path, b"trusted offer")?;
+    let listener = TcpListener::bind("[::1]:0")?;
+    let SocketAddr::V6(address) = listener.local_addr()? else { unreachable!() };
+    let link = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0);
+    let trusted = Identity::generate()?;
+    let stranger = Identity::generate()?;
+    let expected = trusted.fingerprint();
+    let (_, config) = server_for(&Identity::generate()?, true)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    std::thread::scope(|scope| -> Result<()> {
+        let receive = scope.spawn(|| -> Result<_> {
+            let mut saved = Vec::new();
+            for expected_decision in [Decision::Accept, Decision::Ask, Decision::Accept] {
+                let path = listen_until(&listener, config.clone(), target.path(), None, || Instant::now() < deadline,
+                    || Ok(()), |_, _, fingerprint| {
+                        let decision = decide(Policy::Trusted, true, fingerprint == Some(expected.as_str()));
+                        assert_eq!(decision, expected_decision);
+                        decision == Decision::Accept
+                    }, |_| Ok(()))?;
+                saved.extend(path);
+            }
+            Ok(saved)
+        });
+        for (identity, enrolled) in [(&trusted, true), (&stranger, false), (&trusted, true)] {
+            let result = send_with(link, || Ok(vec![address]), std::slice::from_ref(&path), identity, |_| Some(0));
+            if enrolled { assert!(result?); } else { assert!(result.is_err()); }
+        }
+        let saved = receive.join().unwrap()?;
+        assert_eq!(saved.len(), 2);
+        assert_ne!(saved[0], saved[1]);
+        assert_eq!(std::fs::read_dir(target.path())?.count(), 2);
+        for path in saved { assert_eq!(std::fs::read(path)?, b"trusted offer"); }
         Ok(())
     })
 }
@@ -44,7 +87,7 @@ fn an_offer_cannot_start_upload_after_a_receive_session_is_stopped() -> Result<(
     let active = AtomicBool::new(true);
     std::thread::scope(|scope| -> Result<()> {
         let receive = scope.spawn(|| listen_until(&listener, config, destination.path(),
-            Instant::now() + Duration::from_secs(10), || active.load(Ordering::Acquire), || Ok(()),
+            Some(Instant::now() + Duration::from_secs(10)), || active.load(Ordering::Acquire), || Ok(()),
             |_, _, presented| {
                 assert!(presented.is_none());
                 active.store(false, Ordering::Release);
@@ -277,7 +320,7 @@ fn only_the_selected_phone_gets_an_offer() -> Result<()> {
         }));
         let next = |index: usize| {
             let (listener, config) = &phones[index];
-            accept(listener, config, Instant::now() + Duration::from_secs(5), &mut None, || Ok(()))
+            accept(listener, config, Some(Instant::now() + Duration::from_secs(5)), &mut None, || Ok(()))
         };
         // One receiver declines anonymous discovery. Answer in reverse order
         // to make sure the picker still identifies the right certificate.
@@ -321,7 +364,7 @@ fn decline_or_a_changed_receiver_stops_before_the_name_is_sent() -> Result<()> {
         let SocketAddr::V6(addr) = listener.local_addr()? else { unreachable!() };
         let sender = std::thread::spawn(move || send_to("[::1]:0".parse().unwrap(), || Ok(vec![addr]), &source, |_| approve.then_some(0)));
         let next = || -> Result<_> {
-            accept(&listener, &server()?.1, Instant::now() + Duration::from_secs(5), &mut None, || Ok(()))
+            accept(&listener, &server()?.1, Some(Instant::now() + Duration::from_secs(5)), &mut None, || Ok(()))
         };
         let mut discovery = next()?;
         let head = http::read_head(&mut discovery)?;

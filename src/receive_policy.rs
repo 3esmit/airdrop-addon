@@ -12,24 +12,30 @@ pub(crate) enum Policy {
 
 #[derive(Debug)]
 pub(crate) struct Window {
-    end: Instant,
+    end: Option<Instant>,
     stopped: AtomicBool,
 }
 
 impl Window {
     pub(crate) fn new(start: Instant, duration: Duration) -> Self {
-        Self { end: start + duration, stopped: AtomicBool::new(false) }
+        Self { end: Some(start + duration), stopped: AtomicBool::new(false) }
     }
 
-    pub(crate) fn end(&self) -> Instant { self.end }
+    pub(crate) fn until_stopped() -> Self {
+        Self { end: None, stopped: AtomicBool::new(false) }
+    }
+
+    pub(crate) fn end(&self) -> Option<Instant> { self.end }
 
     pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
     }
 
+    pub(crate) fn stopped(&self) -> bool { self.stopped.load(Ordering::Acquire) }
+
     pub(crate) fn active(&self, now: Instant, unlocked: bool) -> bool {
-        if !unlocked || now >= self.end { self.stop(); }
-        !self.stopped.load(Ordering::Acquire)
+        if !unlocked || self.end.is_some_and(|end| now >= end) { self.stop(); }
+        !self.stopped()
     }
 }
 
@@ -75,8 +81,22 @@ mod tests {
     fn everyone_expires_at_a_fixed_deadline() {
         let start = Instant::now();
         let timer = Window::new(start, EVERYONE_WINDOW);
-        assert_eq!(decide(Policy::Everyone, timer.active(timer.end() - Duration::from_millis(1), true), false), Decision::Accept);
-        assert_eq!(decide(Policy::Everyone, timer.active(timer.end(), true), false), Decision::Deny);
+        let end = timer.end().unwrap();
+        assert_eq!(decide(Policy::Everyone, timer.active(end - Duration::from_millis(1), true), false), Decision::Accept);
+        assert_eq!(decide(Policy::Everyone, timer.active(end, true), false), Decision::Deny);
+    }
+
+    #[test]
+    fn untimed_window_keeps_running_after_the_everyone_deadline_until_lock_or_stop() {
+        let timer = Window::until_stopped();
+        let later = Instant::now() + EVERYONE_WINDOW + Duration::from_secs(1);
+        assert_eq!(timer.end(), None);
+        assert!(timer.active(later, true));
+        assert!(!timer.active(later, false));
+        assert!(!timer.active(later, true));
+        let timer = Window::until_stopped();
+        timer.stop();
+        assert!(!timer.active(later, true));
     }
 
     #[test]

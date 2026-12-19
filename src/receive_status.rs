@@ -12,7 +12,8 @@ use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitFo
 #[derive(Serialize)]
 struct Status {
     token: String,
-    end_ms: u64,
+    end_ms: Option<u64>,
+    trusted: bool,
     pid: u32,
 }
 
@@ -37,15 +38,18 @@ pub(crate) struct StatusFile {
 }
 
 impl StatusFile {
-    pub(crate) fn publish(dir: &Path, end: Instant) -> Result<Self> {
+    pub(crate) fn publish(dir: &Path, end: Option<Instant>) -> Result<Self> {
         let mut bytes = [0u8; 16];
         SystemRandom::new().fill(&mut bytes).map_err(|_| anyhow::anyhow!("Could not generate AirDrop session ID"))?;
         let token = format!("{:032x}", u128::from_ne_bytes(bytes));
-        let end_ms: u64 = (SystemTime::now().duration_since(UNIX_EPOCH)?
-            + end.saturating_duration_since(Instant::now())).as_millis().try_into()?;
+        let end_ms = match end {
+            Some(end) => Some((SystemTime::now().duration_since(UNIX_EPOCH)?
+                + end.saturating_duration_since(Instant::now())).as_millis().try_into()?),
+            None => None,
+        };
         fs::create_dir_all(dir)?;
         let status = Self { path: dir.join("receive-state.json"), stop: dir.join(format!("stop-{token}")) };
-        let entry = Status { token, end_ms, pid: std::process::id() };
+        let entry = Status { token, end_ms, trusted: end.is_none(), pid: std::process::id() };
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
         temp.write_all(&serde_json::to_vec(&entry)?)?;
         temp.persist(&status.path).context("Could not publish AirDrop receive status")?;
@@ -73,7 +77,7 @@ mod tests {
     fn stop_request_only_targets_the_current_timed_session() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let state_path = temp.path().join("receive-state.json");
-        let status = StatusFile::publish(temp.path(), Instant::now() + Duration::from_secs(5))?;
+        let status = StatusFile::publish(temp.path(), Some(Instant::now() + Duration::from_secs(5)))?;
         assert!(state_path.is_file());
         assert!(!status.stop_requested());
         fs::File::create(&status.stop)?;
@@ -81,6 +85,18 @@ mod tests {
         drop(status);
         assert!(!state_path.exists());
         assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn trusted_session_publishes_no_deadline_and_can_be_stopped() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let status = StatusFile::publish(temp.path(), None)?;
+        let published: serde_json::Value = serde_json::from_slice(&fs::read(&status.path)?)?;
+        assert_eq!(published["trusted"], true);
+        assert_eq!(published["end_ms"], serde_json::Value::Null);
+        fs::File::create(&status.stop)?;
+        assert!(status.stop_requested());
         Ok(())
     }
 }
