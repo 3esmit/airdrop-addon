@@ -8,7 +8,7 @@ mod dvzip;
 mod http;
 mod messages;
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, SocketAddrV6, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -248,8 +248,7 @@ fn receiver_address(mut link: SocketAddrV6) -> SocketAddrV6 {
     link
 }
 
-/// Listen for one offer. The caller confirms a sender and file name, then marks
-/// the completed temporary file as downloaded before it gets its final name.
+/// Listen for offers and mark each accepted download before publishing it.
 pub(crate) struct Receiver<'a> {
     pub(crate) identity: &'a Identity,
     pub(crate) window: &'a crate::receive_policy::Window,
@@ -284,11 +283,11 @@ pub(crate) fn receive(
     let result = (|| {
         while active() {
             let result = listen_until(&listener, config.clone(), folder, session.window.end(),
-                &active, &mut announce, &mut confirm, &mark);
+                session.repeat, &active, &mut announce, &mut confirm, &mark);
             match result {
                 Ok(Some(path)) => saved(path)?,
                 Ok(None) => {}
-                Err(_) if !active() => break,
+                Err(error) if !error.is::<DestinationError>() && !active() => break,
                 Err(err) => return Err(err),
             }
             if !session.repeat { break; }
@@ -330,6 +329,37 @@ fn respond(out: &mut impl Write, status: &str, body: &[u8], keep_alive: bool) ->
 }
 
 type RequestStream = BufReader<StreamOwned<ServerConnection, Incoming>>;
+
+#[derive(Debug)]
+struct DestinationError;
+
+impl std::fmt::Display for DestinationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Could not save the AirDrop download")
+    }
+}
+
+struct DestinationWriter<'a> {
+    file: &'a mut dyn Write,
+    failed: bool,
+}
+
+impl Write for DestinationWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.file.write(bytes).inspect_err(|_| self.failed = true)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush().inspect_err(|_| self.failed = true)
+    }
+}
+
+fn copy_payload(input: &mut impl Read, file: &mut impl Write, size: u64) -> Result<u64> {
+    // io::copy reports both socket and disk errors. A disk error needs to
+    // reach the caller even when a repeating receiver tolerates peer errors.
+    let mut output = DestinationWriter { file, failed: false };
+    let result = io::copy(&mut input.take(size), &mut output);
+    if output.failed { result.context(DestinationError) } else { Ok(result?) }
+}
 
 fn acknowledge_upload(input: &mut RequestStream) {
     let stream = input.get_mut();
@@ -390,151 +420,171 @@ fn accept(
 #[cfg(test)]
 fn listen(
     listener: TcpListener, config: Arc<ServerConfig>, folder: &Path, announce: impl FnMut() -> Result<()>,
-    confirm: impl FnOnce(&str, &str) -> bool, mark: impl Fn(&Path) -> Result<()>,
+    mut confirm: impl FnMut(&str, &str) -> bool, mark: impl Fn(&Path) -> Result<()>,
 ) -> Result<Option<PathBuf>> {
-    listen_until(&listener, config, folder, Some(Instant::now() + WAIT), || true, announce,
+    listen_until(&listener, config, folder, Some(Instant::now() + WAIT), false, || true, announce,
         |device, file, _| confirm(device, file), mark)
 }
 
 fn listen_until(
     listener: &TcpListener, config: Arc<ServerConfig>, folder: &Path, deadline: Option<Instant>,
-    active: impl Fn() -> bool, mut announce: impl FnMut() -> Result<()>,
-    confirm: impl FnOnce(&str, &str, Option<&str>) -> bool, mark: impl Fn(&Path) -> Result<()>,
+    repeat: bool, active: impl Fn() -> bool, mut announce: impl FnMut() -> Result<()>,
+    mut confirm: impl FnMut(&str, &str, Option<&str>) -> bool, mark: impl Fn(&Path) -> Result<()>,
 ) -> Result<Option<PathBuf>> {
     listener.set_nonblocking(true)?;
     let mut idle = None;
     loop {
-        let mut input = accept(listener, &config, deadline, &mut idle, || {
+        let input = accept(listener, &config, deadline, &mut idle, || {
             ensure!(active(), "AirDrop receive session ended");
             announce()
         })?;
-        // Some clients close the discovery connection without making a request.
-        let Ok(head) = http::read_head(&mut input) else {
-            log::info!("AirDrop connection ended before a complete HTTP request");
-            continue;
-        };
-        if head.line == "POST /Discover HTTP/1.1" {
-            allow_body(input.get_mut(), &head)?;
-            let _ = control(&mut input, &head)?;
-            log::info!("AirDrop discovery request");
-            respond(input.get_mut(), "200 OK", &messages::reply()?, !head.close)?;
-            if !head.close {
-                input.get_ref().sock.0.set_nonblocking(true)?;
-                idle = Some(input);
+        match handle_connection(input, &mut idle, folder, deadline, &active, &mut confirm, &mark) {
+            Ok(PeerOutcome::Continue) => {}
+            Ok(PeerOutcome::Declined) => return Ok(None),
+            Ok(PeerOutcome::Saved(path)) => return Ok(Some(path)),
+            Err(error) if repeat && !error.is::<DestinationError>() => {
+                // Cleanup is scoped to the connection. Other peers can still
+                // offer files during the original receive window.
+                log::info!("AirDrop peer disconnected or sent an invalid transfer");
             }
-            continue;
+            Err(error) => return Err(error),
         }
-        if head.line != "POST /Ask HTTP/1.1" {
-            log::info!("AirDrop unexpected request before offer");
-            let status = if head.line == "POST /Upload HTTP/1.1" { "403 Forbidden" } else { "400 Bad Request" };
-            reply(input.get_mut(), status, &[])?;
-            continue;
-        }
-        log::info!("AirDrop offer headers received");
+    }
+}
+
+enum PeerOutcome { Continue, Declined, Saved(PathBuf) }
+
+fn handle_connection(
+    mut input: RequestStream, idle: &mut Option<RequestStream>, folder: &Path, deadline: Option<Instant>,
+    active: &impl Fn() -> bool, confirm: &mut impl FnMut(&str, &str, Option<&str>) -> bool,
+    mark: &impl Fn(&Path) -> Result<()>,
+) -> Result<PeerOutcome> {
+    // Some clients close the discovery connection without making a request.
+    let Ok(head) = http::read_head(&mut input) else {
+        log::info!("AirDrop connection ended before a complete HTTP request");
+        return Ok(PeerOutcome::Continue);
+    };
+    if head.line == "POST /Discover HTTP/1.1" {
         allow_body(input.get_mut(), &head)?;
-        let body = control(&mut input, &head)?;
-        let Ok(offer) = messages::offer(&body) else {
-            // A plist error can include private values. Only log the structure.
-            log::info!("AirDrop offer rejected");
-            if log::log_enabled!(log::Level::Debug) && body.starts_with(b"bplist00")
-                && let Ok(plist::Value::Dictionary(fields)) = plist::from_bytes(&body) {
-                let files = fields.get("Files").and_then(|v| v.as_array());
-                let file = files.and_then(|v| v.first()).and_then(|v| v.as_dictionary());
-                log::debug!("AirDrop files={:?} sender={} id={} type={} name={} size={} path={} directory={}",
-                    files.map(Vec::len), fields.contains_key("SenderComputerName"), fields.contains_key("TransferID"),
-                    fields.contains_key("TransferType"), file.is_some_and(|f| f.contains_key("FileName")),
-                    file.is_some_and(|f| f.contains_key("FileSize")), file.is_some_and(|f| f.contains_key("FileBomPath")),
-                    file.is_some_and(|f| f.contains_key("FileIsDirectory")));
-            }
-            reply(input.get_mut(), "400 Bad Request", &[])?;
-            continue;
-        };
-        ensure!(deadline.is_none_or(|end| Instant::now() < end), "AirDrop timed out");
-        drop(idle);
-        log::info!("AirDrop file offered");
-        let fingerprint = input.get_ref().conn.peer_certificates()
-            .and_then(|chain| chain.first()).map(crate::tls::fingerprint);
-        if !active() || !confirm(&offer.device, &offer.name, fingerprint.as_deref()) || !active() {
-            reply(input.get_mut(), "403 Forbidden", &[])?;
-            return Ok(None);
+        let _ = control(&mut input, &head)?;
+        log::info!("AirDrop discovery request");
+        respond(input.get_mut(), "200 OK", &messages::reply()?, !head.close)?;
+        if !head.close {
+            input.get_ref().sock.0.set_nonblocking(true)?;
+            *idle = Some(input);
         }
-        // Keep the same reader: the sender may already have pipelined the upload.
-        // Approval never carries over to another connection, even from the same IP.
-        let socket = &mut input.get_mut().sock;
-        // Finish an already accepted transfer after visibility expires, with a separate deadline.
-        socket.1 = Some(Instant::now() + Duration::from_secs(600));
-        socket.0.set_read_timeout(Some(WAIT))?;
-        respond(input.get_mut(), "200 OK", &messages::reply()?, true)?;
-        let head = http::read_head(&mut input)?;
-        if head.line != "POST /Upload HTTP/1.1" || head.transfer_id != offer.transfer_id {
-            reply(input.get_mut(), "403 Forbidden", &[])?;
-            bail!("Upload does not match the approved AirDrop offer");
+        return Ok(PeerOutcome::Continue);
+    }
+    if head.line != "POST /Ask HTTP/1.1" {
+        log::info!("AirDrop unexpected request before offer");
+        let status = if head.line == "POST /Upload HTTP/1.1" { "403 Forbidden" } else { "400 Bad Request" };
+        reply(input.get_mut(), status, &[])?;
+        return Ok(PeerOutcome::Continue);
+    }
+    log::info!("AirDrop offer headers received");
+    allow_body(input.get_mut(), &head)?;
+    let body = control(&mut input, &head)?;
+    let Ok(offer) = messages::offer(&body) else {
+        // A plist error can include private values. Only log the structure.
+        log::info!("AirDrop offer rejected");
+        if log::log_enabled!(log::Level::Debug) && body.starts_with(b"bplist00")
+            && let Ok(plist::Value::Dictionary(fields)) = plist::from_bytes(&body) {
+            let files = fields.get("Files").and_then(|v| v.as_array());
+            let file = files.and_then(|v| v.first()).and_then(|v| v.as_dictionary());
+            log::debug!("AirDrop files={:?} sender={} id={} type={} name={} size={} path={} directory={}",
+                files.map(Vec::len), fields.contains_key("SenderComputerName"), fields.contains_key("TransferID"),
+                fields.contains_key("TransferType"), file.is_some_and(|f| f.contains_key("FileName")),
+                file.is_some_and(|f| f.contains_key("FileSize")), file.is_some_and(|f| f.contains_key("FileBomPath")),
+                file.is_some_and(|f| f.contains_key("FileIsDirectory")));
         }
-        let mime = head.content_type.as_deref().unwrap_or_default();
-        let dvzip = mime.eq_ignore_ascii_case("application/x-dvzip");
-        if !dvzip && !mime.eq_ignore_ascii_case("application/x-cpio") {
-            reply(input.get_mut(), "406 Not Acceptable", &[])?;
-            bail!("Unsupported AirDrop archive format");
-        }
-        log::info!("AirDrop upload accepted, DVZip={dvzip}");
-        allow_body(input.get_mut(), &head)?;
-        if let Some(items) = &offer.batch {
-            let stage = tempfile::tempdir_in(folder)?;
-            let body = http::read_body(&mut input, &head, batch::ARCHIVE_LIMIT)?;
-            let left = if dvzip {
-                let mut decoder = dvzip::Decoder::new(body);
-                batch::extract(&mut decoder, items, &stage, &mark)?;
-                decoder.finish()?.left
-            } else {
-                let mut gzip = flate2::bufread::GzDecoder::new(BufReader::new(body));
-                batch::extract(&mut gzip, items, &stage, &mark)?;
-                cpio::check_padding(&mut gzip)?;
-                let remainder = gzip.into_inner();
-                ensure!(remainder.buffer().is_empty(), "Extra data after AirDrop archive");
-                remainder.get_ref().left
-            };
-            ensure!(left == 0, "AirDrop upload length does not match the archive");
-            let path = batch::publish(&stage, folder)?;
-            acknowledge_upload(&mut input);
-            return Ok(Some(path));
-        }
-        let mut tmp = tempfile::NamedTempFile::new_in(folder)?;
-        let body = http::read_body(&mut input, &head, cpio::MAX_FILE + CONTROL_LIMIT)?;
-        // A phone can wait for our 200 before sending the final HTTP chunk.
-        // Stop after the verified archive and never reuse this connection.
+        reply(input.get_mut(), "400 Bad Request", &[])?;
+        return Ok(PeerOutcome::Continue);
+    };
+    ensure!(deadline.is_none_or(|end| Instant::now() < end), "AirDrop timed out");
+    drop(idle.take());
+    log::info!("AirDrop file offered");
+    let fingerprint = input.get_ref().conn.peer_certificates()
+        .and_then(|chain| chain.first()).map(crate::tls::fingerprint);
+    if !active() || !confirm(&offer.device, &offer.name, fingerprint.as_deref()) || !active() {
+        reply(input.get_mut(), "403 Forbidden", &[])?;
+        return Ok(PeerOutcome::Declined);
+    }
+    // Keep the same reader: the sender may already have pipelined the upload.
+    // Approval never carries over to another connection, even from the same IP.
+    let socket = &mut input.get_mut().sock;
+    // Finish an already accepted transfer after visibility expires, with a separate deadline.
+    socket.1 = Some(Instant::now() + Duration::from_secs(600));
+    socket.0.set_read_timeout(Some(WAIT))?;
+    respond(input.get_mut(), "200 OK", &messages::reply()?, true)?;
+    let head = http::read_head(&mut input)?;
+    if head.line != "POST /Upload HTTP/1.1" || head.transfer_id != offer.transfer_id {
+        reply(input.get_mut(), "403 Forbidden", &[])?;
+        bail!("Upload does not match the approved AirDrop offer");
+    }
+    let mime = head.content_type.as_deref().unwrap_or_default();
+    let dvzip = mime.eq_ignore_ascii_case("application/x-dvzip");
+    if !dvzip && !mime.eq_ignore_ascii_case("application/x-cpio") {
+        reply(input.get_mut(), "406 Not Acceptable", &[])?;
+        bail!("Unsupported AirDrop archive format");
+    }
+    log::info!("AirDrop upload accepted, DVZip={dvzip}");
+    allow_body(input.get_mut(), &head)?;
+    if let Some(items) = &offer.batch {
+        let stage = tempfile::tempdir_in(folder).context(DestinationError)?;
+        let body = http::read_body(&mut input, &head, batch::ARCHIVE_LIMIT)?;
         let left = if dvzip {
             let mut decoder = dvzip::Decoder::new(body);
-            cpio::unpack_entries(&mut decoder, &offer.archive_name, offer.size, &mut tmp)?;
+            batch::extract(&mut decoder, items, &stage, mark)?;
             decoder.finish()?.left
         } else {
             let mut gzip = flate2::bufread::GzDecoder::new(BufReader::new(body));
-            cpio::unpack(&mut gzip, &offer.archive_name, offer.size, &mut tmp)?;
+            batch::extract(&mut gzip, items, &stage, mark)?;
+            cpio::check_padding(&mut gzip)?;
             let remainder = gzip.into_inner();
             ensure!(remainder.buffer().is_empty(), "Extra data after AirDrop archive");
             remainder.get_ref().left
         };
         ensure!(left == 0, "AirDrop upload length does not match the archive");
-        tmp.flush()?;
-        mark(tmp.path())?;
-        // A file sent back from the phone often has the original name. Reserve
-        // each candidate atomically, including if another writer wins the race.
-        let mut path = folder.join(&offer.name);
-        let mut sequence = 1;
-        loop {
-            match tmp.persist_noclobber(&path) {
-                Ok(_) => break,
-                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists && sequence < 1000 => {
-                    tmp = e.file;
-                    sequence += 1;
-                    path = folder.join(numbered(&offer.name, sequence));
-                }
-                Err(e) => return Err(e.error.into()),
-            }
-        }
+        let path = batch::publish(&stage, folder).context(DestinationError)?;
         acknowledge_upload(&mut input);
-        log::info!("AirDrop file saved");
-        return Ok(Some(path));
+        return Ok(PeerOutcome::Saved(path));
     }
+    let mut tmp = tempfile::NamedTempFile::new_in(folder).context(DestinationError)?;
+    let body = http::read_body(&mut input, &head, cpio::MAX_FILE + CONTROL_LIMIT)?;
+    // A phone can wait for our 200 before sending the final HTTP chunk.
+    // Stop after the verified archive and never reuse this connection.
+    let left = if dvzip {
+        let mut decoder = dvzip::Decoder::new(body);
+        cpio::unpack_entries(&mut decoder, &offer.archive_name, offer.size, &mut tmp)?;
+        decoder.finish()?.left
+    } else {
+        let mut gzip = flate2::bufread::GzDecoder::new(BufReader::new(body));
+        cpio::unpack(&mut gzip, &offer.archive_name, offer.size, &mut tmp)?;
+        let remainder = gzip.into_inner();
+        ensure!(remainder.buffer().is_empty(), "Extra data after AirDrop archive");
+        remainder.get_ref().left
+    };
+    ensure!(left == 0, "AirDrop upload length does not match the archive");
+    tmp.flush().context(DestinationError)?;
+    mark(tmp.path()).context(DestinationError)?;
+    // A file sent back from the phone often has the original name. Reserve
+    // each candidate atomically, including if another writer wins the race.
+    let mut path = folder.join(&offer.name);
+    let mut sequence = 1;
+    loop {
+        match tmp.persist_noclobber(&path) {
+            Ok(_) => break,
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists && sequence < 1000 => {
+                tmp = e.file;
+                sequence += 1;
+                path = folder.join(numbered(&offer.name, sequence));
+            }
+            Err(e) => return Err(e.error).context(DestinationError),
+        }
+    }
+    acknowledge_upload(&mut input);
+    log::info!("AirDrop file saved");
+    Ok(PeerOutcome::Saved(path))
 }
 
 fn numbered(name: &str, n: u32) -> String {

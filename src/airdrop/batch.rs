@@ -155,16 +155,17 @@ pub(super) fn extract(
         let output = parts.iter().fold(stage.path().to_path_buf(), |p, part| p.join(part));
         if is_dir {
             ensure!(size == 0, "Invalid AirDrop folder entry");
-            fs::create_dir_all(output)?;
+            fs::create_dir_all(output).context(super::DestinationError)?;
         } else {
             files = files.checked_add(size).context("AirDrop archive too large")?;
             ensure!(files <= MAX_FILE, "AirDrop transfer exceeds 512 MiB");
-            fs::create_dir_all(output.parent().context("No AirDrop destination parent")?)?;
-            let mut file = File::options().create_new(true).write(true).open(&output)?;
-            ensure!(io::copy(&mut input.by_ref().take(size), &mut file)? == size, "Incomplete AirDrop file");
-            file.flush()?;
+            fs::create_dir_all(output.parent().context("No AirDrop destination parent")?)
+                .context(super::DestinationError)?;
+            let mut file = File::options().create_new(true).write(true).open(&output).context(super::DestinationError)?;
+            ensure!(super::copy_payload(&mut input, &mut file, size)? == size, "Incomplete AirDrop file");
+            file.flush().context(super::DestinationError)?;
             drop(file);
-            mark(&output)?;
+            mark(&output).context(super::DestinationError)?;
         }
     }
     ensure!(roots.values().all(|(_, present)| *present), "AirDrop archive is missing an offered item");

@@ -4,7 +4,7 @@ param([string]$AssetUrl)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $root 'dist'
-$version = '0.3.1'
+$version = '0.3.2'
 $zipName = "airdrop-$version-x64.zip"
 $binary = Join-Path $root 'target\release\airdrop.exe'
 if (!(Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'Build the release executable first.' }

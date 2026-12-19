@@ -129,7 +129,7 @@ pub(super) fn unpack_entries(mut input: impl Read, archive_name: &str, expected_
         ensure!(parent == folder, "unexpected cpio directory");
         if item == name {
             ensure!(!got_file && expected_size.is_none_or(|n| n == size), "the file differs from the offer");
-            ensure!(io::copy(&mut input.by_ref().take(size), &mut output)? == size, "incomplete cpio file");
+            ensure!(super::copy_payload(&mut input, &mut output, size)? == size, "incomplete cpio file");
             got_file = true;
         } else {
             // AppleDouble metadata can precede or follow its file (UP-7a). Never save it.

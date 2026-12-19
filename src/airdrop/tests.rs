@@ -18,7 +18,7 @@ fn grouped_files_arrive_and_offer_carries_the_authenticated_sender_identity() ->
     let (_, config) = server_for(&Identity::generate()?, true)?;
     std::thread::scope(|scope| -> Result<()> {
         let receive = scope.spawn(|| listen_until(&listener, config, destination.path(),
-            Some(Instant::now() + Duration::from_secs(10)), || true, || Ok(()),
+            Some(Instant::now() + Duration::from_secs(10)), false, || true, || Ok(()),
             |_, _, fingerprint| fingerprint == Some(expected.as_str()), |_| Ok(())));
         assert!(send_with(
             SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
@@ -52,7 +52,7 @@ fn an_untimed_listener_can_receive_twice_from_the_same_enrolled_identity() -> Re
         let receive = scope.spawn(|| -> Result<_> {
             let mut saved = Vec::new();
             for expected_decision in [Decision::Accept, Decision::Ask, Decision::Accept] {
-                let path = listen_until(&listener, config.clone(), target.path(), None, || Instant::now() < deadline,
+                let path = listen_until(&listener, config.clone(), target.path(), None, true, || Instant::now() < deadline,
                     || Ok(()), |_, _, fingerprint| {
                         let decision = decide(Policy::Trusted, true, fingerprint == Some(expected.as_str()));
                         assert_eq!(decision, expected_decision);
@@ -76,6 +76,50 @@ fn an_untimed_listener_can_receive_twice_from_the_same_enrolled_identity() -> Re
 }
 
 #[test]
+fn interrupted_upload_does_not_end_a_repeating_receiver() -> Result<()> {
+    let source = tempfile::tempdir()?;
+    let target = tempfile::tempdir()?;
+    let file = source.path().join("complete.txt");
+    std::fs::write(&file, b"complete transfer")?;
+    let listener = TcpListener::bind("[::1]:0")?;
+    let SocketAddr::V6(address) = listener.local_addr()? else { unreachable!() };
+    let sender = Identity::generate()?;
+    let fingerprint = sender.fingerprint();
+    let (_, server) = server_for(&Identity::generate()?, true)?;
+    let client = ClientConfig::builder_with_provider(crate::tls::provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous().with_custom_certificate_verifier(Arc::new(AnyCert::new()))
+        .with_client_auth_cert(vec![sender.cert.clone()], sender.key.clone_key().into())?;
+    std::thread::scope(|scope| -> Result<()> {
+        let receive = scope.spawn(|| listen_until(&listener, server, target.path(),
+            Some(Instant::now() + Duration::from_secs(10)), true, || true, || Ok(()),
+            |_, _, presented| presented == Some(fingerprint.as_str()), |_| Ok(())));
+        let tcp = TcpStream::connect(address)?;
+        tcp.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let tls = ClientConnection::new(Arc::new(client), (*address.ip()).into())?;
+        let mut wire = BufReader::new(StreamOwned::new(tls, tcp));
+        let (id, offer) = messages::ask(&fingerprint[..12], "interrupted.txt", 5)?;
+        write!(wire.get_mut(), "POST /Ask HTTP/1.1\r\nContent-Length: {}\r\n\r\n", offer.len())?;
+        wire.get_mut().write_all(&offer)?;
+        wire.get_mut().flush()?;
+        response(&mut wire)?;
+        write!(wire.get_mut(), "POST /Upload HTTP/1.1\r\nContent-Type: application/x-dvzip\r\nTransferID: {id}\r\nContent-Length: 20\r\n\r\n")?;
+        wire.get_mut().write_all(&0x8000_0010u32.to_be_bytes())?;
+        wire.get_mut().conn.send_close_notify();
+        wire.get_mut().flush()?;
+        drop(wire);
+
+        let link = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0);
+        let sent = send_with(link, || Ok(vec![address]), &[file], &sender, |_| Some(0));
+        let saved = receive.join().unwrap()?.context("the second file was not received")?;
+        assert!(sent?);
+        assert_eq!(std::fs::read(saved)?, b"complete transfer");
+        assert_eq!(std::fs::read_dir(target.path())?.count(), 1);
+        Ok(())
+    })
+}
+
+#[test]
 fn an_offer_cannot_start_upload_after_a_receive_session_is_stopped() -> Result<()> {
     let source = tempfile::tempdir()?;
     let destination = tempfile::tempdir()?;
@@ -87,7 +131,7 @@ fn an_offer_cannot_start_upload_after_a_receive_session_is_stopped() -> Result<(
     let active = AtomicBool::new(true);
     std::thread::scope(|scope| -> Result<()> {
         let receive = scope.spawn(|| listen_until(&listener, config, destination.path(),
-            Some(Instant::now() + Duration::from_secs(10)), || active.load(Ordering::Acquire), || Ok(()),
+            Some(Instant::now() + Duration::from_secs(10)), false, || active.load(Ordering::Acquire), || Ok(()),
             |_, _, presented| {
                 assert!(presented.is_none());
                 active.store(false, Ordering::Release);
@@ -103,7 +147,7 @@ fn an_offer_cannot_start_upload_after_a_receive_session_is_stopped() -> Result<(
 }
 
 // Exercise both HTTPS endpoints over IPv6 loopback. No multicast, adapter or phone is involved.
-fn pair(accept: bool, collision: bool, fail_mark: bool) -> Result<()> {
+fn pair(accept: bool, collision: bool, fail_mark: bool, repeat: bool) -> Result<()> {
     let source = tempfile::tempdir()?;
     let destination = tempfile::tempdir()?;
     let name = "café.txt";
@@ -122,7 +166,8 @@ fn pair(accept: bool, collision: bool, fail_mark: bool) -> Result<()> {
     let mut asked = false;
     let marked = AtomicBool::new(false);
     let (sent, saved) = std::thread::scope(|scope| {
-        let handle = scope.spawn(|| listen(listener, config, destination.path(), || Ok(()), |peer, file| {
+        let handle = scope.spawn(|| listen_until(&listener, config, destination.path(),
+            Some(Instant::now() + Duration::from_secs(10)), repeat, || true, || Ok(()), |peer, file, _| {
             assert_eq!((peer, file), ("RustyFiles", name));
             asked = true;
             accept
@@ -141,7 +186,7 @@ fn pair(accept: bool, collision: bool, fail_mark: bool) -> Result<()> {
     assert!(asked);
     assert_eq!(marked.load(Ordering::Relaxed), accept);
     if fail_mark {
-        assert!(sent.is_err() && saved.is_err() && !received.exists());
+        assert!(sent.is_err() && saved.unwrap_err().is::<DestinationError>() && !received.exists());
     } else if collision {
         assert!(sent?);
         let target = destination.path().join("café (3).txt");
@@ -162,16 +207,19 @@ fn pair(accept: bool, collision: bool, fail_mark: bool) -> Result<()> {
 }
 
 #[test]
-fn approved_file_arrives_intact() -> Result<()> { pair(true, false, false) }
+fn approved_file_arrives_intact() -> Result<()> { pair(true, false, false, false) }
 
 #[test]
-fn decline_prevents_upload() -> Result<()> { pair(false, false, false) }
+fn decline_prevents_upload() -> Result<()> { pair(false, false, false, false) }
 
 #[test]
-fn never_replace_an_existing_file() -> Result<()> { pair(true, true, false) }
+fn never_replace_an_existing_file() -> Result<()> { pair(true, true, false, false) }
 
 #[test]
-fn unmarked_files_are_discarded() -> Result<()> { pair(true, false, true) }
+fn unmarked_files_are_discarded() -> Result<()> {
+    pair(true, false, true, false)?;
+    pair(true, false, true, true)
+}
 
 #[test]
 fn receiver_uses_the_bridge_port_only_on_the_selected_link() {
