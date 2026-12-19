@@ -14,15 +14,17 @@ use anyhow::{Context, Result, bail, ensure};
 use dialog::{Dialog, Wait};
 use receive_policy::Policy;
 use std::ffi::{OsStr, OsString};
+use std::fs::{File, TryLockError};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND};
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW};
-use windows::Win32::System::Threading::CreateMutexW;
-use windows::core::{PCWSTR, w};
+use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+use windows::core::{HRESULT, PCWSTR, w};
+use profile::Profile;
 use receive_ui::{choose_destination, preferences, receive_session};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -100,18 +102,32 @@ impl Language {
     }
 }
 
-struct Instance(HANDLE);
-impl Instance {
-    fn acquire() -> Result<Self> {
-        let handle = unsafe { CreateMutexW(None, false, w!(r"Local\RustyFiles.AirDrop.Addon.v1"))? };
-        let existing = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-        let instance = Self(handle);
-        ensure!(!existing, "An AirDrop window is already open.");
-        Ok(instance)
+fn reserve_action(directory: &Path, action: &Action) -> Result<File> {
+    let (name, busy) = match action {
+        Action::Open => ("launcher.lock", "The AirDrop menu is already open."),
+        Action::Preferences => ("settings.lock", "AirDrop settings are already open."),
+        Action::Send(_) | Action::SendMany(_) => ("send.lock", "An AirDrop send is already in progress."),
+        Action::Receive(_) | Action::ReceiveSession(_) => ("receive.lock", "AirDrop is already receiving in this profile."),
+    };
+    let lock = profile::lock_file(directory, name)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => bail!(busy),
+        Err(TryLockError::Error(error)) => Err(error).context("Could not reserve the AirDrop window"),
     }
 }
-impl Drop for Instance {
-    fn drop(&mut self) { let _ = unsafe { CloseHandle(self.0) }; }
+
+fn check_previous_version(name: PCWSTR) -> Result<()> {
+    // An update can leave a running older version behind. It saves the entire
+    // profile without the new lock, so wait for that window to be closed first.
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, name) } {
+        Ok(handle) => {
+            unsafe { CloseHandle(handle)? };
+            bail!("Close the previous AirDrop version before opening this one.");
+        }
+        Err(error) if error.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => Ok(()),
+        Err(error) => Err(error).context("Could not check for the previous AirDrop version"),
+    }
 }
 
 fn open_ui(lang: Language, link: Option<&awdl::Link>, shell: bool) -> Result<Action> {
@@ -142,7 +158,7 @@ fn open_ui(lang: Language, link: Option<&awdl::Link>, shell: bool) -> Result<Act
         Some((0, _)) => rfd::FileDialog::new().pick_files().map_or(Action::Open, Action::SendMany),
         Some((1, _)) => rfd::FileDialog::new().pick_folder().map_or(Action::Open, Action::Send),
         Some((2, _)) if shell => Action::ReceiveSession(Policy::Ask),
-        Some((2, _)) => choose_destination(&profile::Profile::load()?).map_or(Action::Open, Action::Receive),
+        Some((2, _)) => choose_destination(&Profile::load()?).map_or(Action::Open, Action::Receive),
         Some((3, _)) => Action::ReceiveSession(Policy::Trusted),
         Some((4, _)) => Action::ReceiveSession(Policy::Everyone),
         Some((5, _)) => Action::Preferences,
@@ -200,15 +216,13 @@ enum Event {
 }
 
 fn transfer(link: awdl::Link, action: Action, shell_owner: Option<u32>, events: &mpsc::Sender<Event>) -> Result<Option<PathBuf>> {
-    use receive_policy::Decision;
-    let (targets, send, policy) = match action {
-        Action::Send(file) => (vec![file], true, Policy::Ask),
-        Action::SendMany(files) => (files, true, Policy::Ask),
-        Action::Receive(folder) => (vec![folder], false, Policy::Ask),
+    let (targets, send) = match action {
+        Action::Send(file) => (vec![file], true),
+        Action::SendMany(files) => (files, true),
+        Action::Receive(folder) => (vec![folder], false),
         _ => return Ok(None),
     };
-    let mut profile = profile::Profile::load()?;
-    let identity = profile.identity()?;
+    let identity = Profile::identity()?;
     let paths = targets.iter().map(|path| validate(path, send)).collect::<Result<Vec<_>>>()?;
     let path = paths.first().context("Choose an AirDrop item.")?;
     ensure!(link.is_current(), "The AirDrop link changed. Reopen AirDrop.");
@@ -229,8 +243,7 @@ fn transfer(link: awdl::Link, action: Action, shell_owner: Option<u32>, events: 
             confirm(peers, &picked)
         })?;
         if sent {
-            profile.record(path.clone(), true, paths.len());
-            if let Err(error) = profile.save() { log::warn!("Could not record AirDrop history: {error}"); }
+            Profile::record_transfer(path.clone(), true, paths.len());
         }
         Ok(sent.then(|| path.clone()))
     } else {
@@ -240,17 +253,12 @@ fn transfer(link: awdl::Link, action: Action, shell_owner: Option<u32>, events: 
         let keep_open = || owner.as_ref().is_none_or(|owner| owner.running());
         let session = airdrop::Receiver { identity: &identity, window: &timer, authenticate_senders: false, repeat: false, keep_open: &keep_open };
         airdrop::receive(&link.alias, link.address, &path, session,
-            |peer, name, fingerprint| {
-                let live = timer.active(Instant::now(), receive_policy::windows_unlocked()) && link.is_current();
-                match receive_policy::decide(policy, live, profile.trusted(fingerprint)) {
-                    Decision::Accept => true,
-                    Decision::Ask => confirm(&[peer.to_owned()], name).is_some(),
-                    Decision::Deny => false,
-                }
+            |peer, name, _| {
+                timer.active(Instant::now(), receive_policy::windows_unlocked()) && link.is_current()
+                    && confirm(&[peer.to_owned()], name).is_some()
             }, mark_download, |file| { saved = Some(file); Ok(()) })?;
         if let Some(file) = &saved {
-            profile.remember(file.clone());
-            if let Err(error) = profile.save() { log::warn!("Could not record AirDrop history: {error}"); }
+            Profile::record_transfer(file.clone(), false, 1);
         }
         Ok(saved)
     }
@@ -310,14 +318,19 @@ fn perform(lang: Language, link: awdl::Link, action: Action, shell_owner: Option
 }
 
 fn run(action: Action, lang: Language, shell_owner: Option<u32>) -> Result<()> {
-    let _instance = Instance::acquire()?;
-    let links = awdl::links().map_err(|_| anyhow::anyhow!("Windows could not find a ready AWDL link."))?;
-    let action = if action == Action::Open { open_ui(lang, links.first(), shell_owner.is_some())? } else { action };
-    if action == Action::Preferences { return preferences(lang); }
+    check_previous_version(w!(r"Local\RustyFiles.AirDrop.Addon.v1"))?;
+    let directory = profile::directory()?;
+    let links = if action == Action::Preferences { Vec::new() } else {
+        awdl::links().map_err(|_| anyhow::anyhow!("Windows could not find a ready AWDL link."))?
+    };
+    let action = if action == Action::Open || (links.is_empty() && action != Action::Preferences) {
+        let _launcher = reserve_action(&directory, &Action::Open)?;
+        open_ui(lang, links.first(), shell_owner.is_some())?
+    } else { action };
     if action == Action::Open { return Ok(()); }
-    if links.is_empty() {
-        if open_ui(lang, None, shell_owner.is_some())? == Action::Preferences { return preferences(lang); }
-    } else if let Some(link) = choose_link(lang, links)? {
+    let _activity = reserve_action(&directory, &action)?;
+    if action == Action::Preferences { return preferences(lang); }
+    if let Some(link) = choose_link(lang, links)? {
         match action {
             Action::ReceiveSession(policy) => receive_session(lang, link, shell_owner, policy)?,
             _ => perform(lang, link, action, shell_owner)?,
@@ -382,6 +395,45 @@ mod tests {
         assert_eq!(owner, Some(u32::MAX));
         assert!(arguments(["--receive-prompted"].into_iter().map(OsString::from)).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn a_sender_and_settings_can_open_while_the_receiver_keeps_its_reservation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().to_path_buf();
+        let receiver = Action::ReceiveSession(Policy::Ask);
+        let sender = Action::Send(folder.join("send.txt"));
+        let status = receive_status::StatusFile::publish(&folder, Policy::Ask, None)?;
+
+        let receive_lock = reserve_action(&folder, &receiver)?;
+        let settings_lock = reserve_action(&folder, &Action::Preferences)?;
+        let send_lock = reserve_action(&folder, &sender)?;
+        assert!(reserve_action(&folder, &Action::Receive(folder.clone())).is_err());
+        assert!(reserve_action(&folder, &sender).is_err());
+        assert!(reserve_action(&folder, &Action::Preferences).is_err());
+        drop(send_lock);
+        let _next_send = reserve_action(&folder, &sender)?;
+        assert!(!status.stop_requested());
+        assert!(reserve_action(&folder, &receiver).is_err());
+        drop(settings_lock);
+        drop(receive_lock);
+        let _next_receive = reserve_action(&folder, &receiver)?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_open_previous_version_blocks_the_new_addon_until_it_closes() -> Result<()> {
+        use windows::Win32::System::Threading::CreateMutexW;
+
+        let name: Vec<u16> = format!(r"Local\RustyFiles.AirDrop.UpgradeTest.{}", std::process::id())
+            .encode_utf16().chain([0]).collect();
+        let name = PCWSTR(name.as_ptr());
+        check_previous_version(name)?;
+        let previous = unsafe { CreateMutexW(None, false, name)? };
+        let result = check_previous_version(name);
+        unsafe { CloseHandle(previous)? };
+        assert!(result.is_err());
+        check_previous_version(name)
     }
 
     #[test]

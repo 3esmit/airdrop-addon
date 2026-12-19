@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
@@ -21,8 +21,8 @@ pub(crate) fn choose_destination(profile: &Profile) -> Option<PathBuf> {
 
 pub(crate) fn preferences(lang: Language) -> Result<()> {
     let t = |en, pt, tr| lang.text(en, pt, tr);
-    let mut profile = Profile::load()?;
     loop {
+        let profile = Profile::load()?;
         let detail = match &profile.destination {
             Some(path) => path.display().to_string(),
             None => t("Choose where to receive files.", "Escolha onde receber os arquivos.", "Dosyaların alınacağı klasörü seçin.").to_owned(),
@@ -35,12 +35,15 @@ pub(crate) fn preferences(lang: Language) -> Result<()> {
         match dialog::ask(Dialog { heading: "AirDrop", detail: &detail, buttons: &actions, choices: &[] })? {
             Some((0, _)) => {
                 if let Some(path) = choose_destination(&profile) {
-                    profile.destination = Some(validate(&path, false)?);
-                    profile.save()?;
+                    let destination = validate(&path, false)?;
+                    Profile::update(|profile| {
+                        profile.destination = Some(destination);
+                        Ok(())
+                    })?;
                 }
             }
-            Some((1, _)) => history(&profile, lang)?,
-            Some((2, _)) => trust(&mut profile, lang)?,
+            Some((1, _)) => history(&Profile::load()?, lang)?,
+            Some((2, _)) => trust(lang)?,
             _ => return Ok(()),
         }
     }
@@ -68,9 +71,9 @@ fn history(profile: &Profile, lang: Language) -> Result<()> {
     Ok(())
 }
 
-fn trust(profile: &mut Profile, lang: Language) -> Result<()> {
+fn trust(lang: Language) -> Result<()> {
     let t = |en, pt, tr| lang.text(en, pt, tr);
-    let identity = profile.identity()?.fingerprint();
+    let identity = Profile::identity()?.fingerprint();
     let heading = t("Trusted devices", "Dispositivos confiáveis", "Güvenilen aygıtlar");
     let detail = format!("{}\n\n{identity}", t("This computer’s public fingerprint", "Impressão digital pública deste computador", "Bu bilgisayarın açık parmak izi"));
     let buttons = [
@@ -102,12 +105,12 @@ fn trust(profile: &mut Profile, lang: Language) -> Result<()> {
                     ));
                     if dialog::ask(Dialog { heading, detail: &details,
                         buttons: &[t("Trust this fingerprint", "Confiar nesta impressão digital", "Bu parmak izine güven")], choices: &[] })?.is_some() {
-                        profile.enroll(fingerprint, label)?;
-                        profile.save()?;
+                        Profile::update(|profile| profile.enroll(fingerprint, label))?;
                     }
                 }
             }
             Some((2, _)) => {
+                let profile = Profile::load()?;
                 let peers: Vec<_> = profile.peers().map(|(key, name)| (key.to_owned(), format!("{name}\n{key}"))).collect();
                 let choices: Vec<_> = peers.iter().map(|(_, label)| label.clone()).collect();
                 if choices.is_empty() {
@@ -115,8 +118,10 @@ fn trust(profile: &mut Profile, lang: Language) -> Result<()> {
                 } else if let Some((_, Some(index))) = dialog::ask(Dialog { heading, detail: "",
                     buttons: &[t("Remove", "Remover", "Kaldır")], choices: &choices })? {
                     if let Some((key, _)) = peers.get(index) {
-                        profile.revoke(key);
-                        profile.save()?;
+                        Profile::update(|profile| {
+                            profile.revoke(key);
+                            Ok(())
+                        })?;
                     }
                 }
             }
@@ -132,7 +137,7 @@ enum ReceiveEvent {
 
 pub(crate) fn receive_session(lang: Language, link: awdl::Link, shell_owner: Option<u32>, policy: Policy) -> Result<()> {
     let t = |en, pt, tr| lang.text(en, pt, tr);
-    let mut profile = Profile::load()?;
+    let profile = Profile::load()?;
     let Some(folder) = choose_destination(&profile) else { return Ok(()) };
     let folder = validate(&folder, false)?;
     let (title, explanation) = match policy {
@@ -160,7 +165,7 @@ pub(crate) fn receive_session(lang: Language, link: awdl::Link, shell_owner: Opt
     }
     ensure!(receive_policy::windows_unlocked(), "Windows must be unlocked to start receiving AirDrop");
     ensure!(link.is_current(), "The AirDrop link changed. Reopen AirDrop.");
-    let identity = profile.identity()?;
+    let identity = Profile::identity()?;
     let timer = Arc::new(policy.window(Instant::now()));
     let status_file = crate::receive_status::StatusFile::publish(&crate::profile::directory()?, policy, timer.end())?;
     let worker_timer = Arc::clone(&timer);
@@ -170,7 +175,6 @@ pub(crate) fn receive_session(lang: Language, link: awdl::Link, shell_owner: Opt
         let mut count = 0usize;
         let received = (|| {
             let owner = shell_owner.map(crate::receive_status::Owner::open).transpose()?;
-            let profile = RefCell::new(profile);
             let next_link_check = Cell::new(Instant::now());
             let keep_open = || {
                 if status_file.stop_requested() || owner.as_ref().is_some_and(|owner| !owner.running()) {
@@ -187,7 +191,10 @@ pub(crate) fn receive_session(lang: Language, link: awdl::Link, shell_owner: Opt
             airdrop::receive(&link.alias, link.address, &folder, session,
             |peer, name, fingerprint| {
                 let current = active() && link.is_current();
-                match receive_policy::decide(policy, current, profile.borrow().trusted(fingerprint)) {
+                // An open receive session must pick up a revocation before its next offer.
+                let trusted = current && policy == Policy::Trusted && fingerprint.is_some()
+                    && Profile::load().is_ok_and(|profile| profile.trusted(fingerprint));
+                match receive_policy::decide(policy, current, trusted) {
                     Decision::Accept => true,
                     Decision::Deny => false,
                     Decision::Ask => {
@@ -207,9 +214,7 @@ pub(crate) fn receive_session(lang: Language, link: awdl::Link, shell_owner: Opt
                 }
             }, mark_download, |file| {
                 count += 1;
-                let mut profile = profile.borrow_mut();
-                profile.remember(file);
-                if let Err(error) = profile.save() { log::warn!("Could not record AirDrop history: {error}"); }
+                Profile::record_transfer(file, false, 1);
                 Ok(())
             })
         })();

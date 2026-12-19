@@ -31,6 +31,8 @@ Open **AirDrop settings** in the add-on to choose the receive folder, see transf
 
 The dock can start and stop repeating receive sessions when RustyFiles runs as the replacement shell. Starting a session requires an active AWDL link. The trusted-device row requires add-on version 0.3 or later. **Stay visible and ask** requires version 0.4 or later.
 
+Starting a send or opening AirDrop settings leaves the receive session active. The receiver uses the current trusted-device list for each offer, so removing a trusted device takes effect on its next offer.
+
 ## Wi-Fi and AirDrop in the dock
 
 On RustyFiles' [AirDrop preview branch](https://github.com/3esmit/rustyfiles/tree/feature/airdrop-prompted-receiving), enable **Show AirDrop in dock network controls (experimental)** in **Settings → Dock and shell → Right island**. Open the dock's network controls. **Open AirDrop** is in the expanded Wi-Fi panel, or in Network if the Wi-Fi panel is unavailable. The row reports whether the AWDL link is ready and opens the installed add-on. The same Control Centre uses Windows' Wi-Fi controls to list networks and manage connections.

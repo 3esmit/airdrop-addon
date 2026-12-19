@@ -76,6 +76,53 @@ fn an_untimed_listener_can_receive_twice_from_the_same_enrolled_identity() -> Re
 }
 
 #[test]
+fn a_profile_can_send_while_an_incoming_offer_waits_for_approval() -> Result<()> {
+    let local = tempfile::tempdir()?;
+    let remote = tempfile::tempdir()?;
+    let outgoing = local.path().join("outgoing.txt");
+    let incoming = remote.path().join("incoming.txt");
+    std::fs::write(&outgoing, b"outgoing")?;
+    std::fs::write(&incoming, b"incoming")?;
+    let local_listener = TcpListener::bind("[::1]:0")?;
+    let remote_listener = TcpListener::bind("[::1]:0")?;
+    let SocketAddr::V6(local_address) = local_listener.local_addr()? else { unreachable!() };
+    let SocketAddr::V6(remote_address) = remote_listener.local_addr()? else { unreachable!() };
+    let link = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0);
+    let local_server = server()?.1;
+    let remote_server = server()?.1;
+    let (offered, offer) = std::sync::mpsc::channel();
+    let (sent, send_complete) = std::sync::mpsc::channel();
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    std::thread::scope(|scope| -> Result<()> {
+        let local_dir = local.path();
+        let remote_dir = remote.path();
+        let local_receive = scope.spawn(move || {
+            let _receiving = crate::reserve_action(local_dir, &crate::Action::Receive(local_dir.to_owned()))?;
+            listen_until(&local_listener, local_server, local_dir, Some(deadline), true, || true, || Ok(()),
+                |_, name, _| offered.send(()).is_ok() && name == "incoming.txt"
+                    && send_complete.recv_timeout(Duration::from_secs(5)).is_ok(),
+                |_| Ok(()))
+        });
+        let remote_receive = scope.spawn(move || {
+            listen_until(&remote_listener, remote_server, remote_dir, Some(deadline), false, || true, || Ok(()),
+                |_, name, _| name == "outgoing.txt", |_| Ok(()))
+        });
+        let remote_send = scope.spawn(|| send_to(link, || Ok(vec![local_address]), &incoming, |_| Some(0)));
+        offer.recv_timeout(Duration::from_secs(5))?;
+        let _sending = crate::reserve_action(local_dir, &crate::Action::Send(outgoing.clone()))?;
+        assert!(send_to(link, || Ok(vec![remote_address]), &outgoing, |_| Some(0))?);
+        sent.send(())?;
+        assert!(remote_send.join().unwrap()?);
+        let saved_locally = local_receive.join().unwrap()?.context("incoming transfer was not saved")?;
+        let saved_remotely = remote_receive.join().unwrap()?.context("outgoing transfer was not saved")?;
+        assert_eq!(std::fs::read(saved_locally)?, b"incoming");
+        assert_eq!(std::fs::read(saved_remotely)?, b"outgoing");
+        Ok(())
+    })
+}
+
+#[test]
 fn repeating_prompted_receiver_asks_again_after_a_decline() -> Result<()> {
     use crate::receive_policy::{Decision, Policy, decide};
 

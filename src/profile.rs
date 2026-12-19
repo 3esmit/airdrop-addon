@@ -1,12 +1,16 @@
 use std::collections::BTreeMap;
+use std::fs::{File, TryLockError};
 use std::io::{Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData};
+use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 use windows::core::PCWSTR;
 
 use crate::airdrop::Identity;
@@ -49,6 +53,14 @@ pub(crate) fn directory() -> Result<PathBuf> {
 }
 
 fn location() -> Result<PathBuf> { Ok(directory()?.join("profile.dpapi")) }
+
+pub(crate) fn lock_file(dir: &Path, name: &str) -> Result<File> {
+    std::fs::create_dir_all(dir)?;
+    // Every participant must lock the same file, even while the profile itself
+    // is atomically replaced. Keep the lock file in place while a handle is open.
+    Ok(File::options().create(true).truncate(false).read(true).write(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0).open(dir.join(name))?)
+}
 
 fn protected(mut input: Vec<u8>, write: bool) -> Result<Vec<u8>> {
     let source = CRYPT_INTEGER_BLOB { cbData: input.len().try_into()?, pbData: input.as_mut_ptr() };
@@ -103,36 +115,69 @@ fn load_at(path: &Path) -> Result<Profile> {
     Ok(result)
 }
 
+fn update_at<T>(path: &Path, edit: impl FnOnce(&mut Profile) -> Result<T>) -> Result<T> {
+    let directory = path.parent().context("AirDrop profile has no folder")?;
+    let lock = lock_file(directory, "profile.lock")?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Err(TryLockError::WouldBlock) => bail!("Another AirDrop window is updating the profile."),
+            Err(TryLockError::Error(error)) => return Err(error).context("Could not lock the AirDrop profile"),
+        }
+    }
+    let mut profile = load_at(path)?;
+    let result = edit(&mut profile)?;
+    write_at(path, &profile)?;
+    Ok(result)
+}
+
+fn identity_at(path: &Path) -> Result<Identity> {
+    fn read(stored: &StoredIdentity) -> Identity {
+        Identity::from_parts(CertificateDer::from(stored.certificate.clone()),
+            PrivatePkcs8KeyDer::from(stored.private_key.clone()))
+    }
+
+    if let Some(stored) = load_at(path)?.identity {
+        return Ok(read(&stored));
+    }
+    update_at(path, |profile| {
+        if let Some(stored) = &profile.identity {
+            return Ok(read(stored));
+        }
+        let identity = Identity::generate()?;
+        profile.identity = Some(StoredIdentity {
+            certificate: identity.cert.to_vec(),
+            private_key: identity.key.secret_pkcs8_der().to_vec(),
+        });
+        Ok(identity)
+    })
+}
+
 impl Profile {
     pub(crate) fn load() -> Result<Self> { load_at(&location()?) }
 
-    pub(crate) fn save(&self) -> Result<()> { write_at(&location()?, self) }
-
-    pub(crate) fn remember(&mut self, path: PathBuf) {
-        self.record(path, false, 1);
+    pub(crate) fn update<T>(edit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        update_at(&location()?, edit)
     }
 
-    pub(crate) fn record(&mut self, path: PathBuf, outgoing: bool, items: usize) {
+    pub(crate) fn record_transfer(path: PathBuf, outgoing: bool, items: usize) {
+        if let Err(error) = Self::update(|profile| {
+            profile.record(path, outgoing, items);
+            Ok(())
+        }) {
+            log::warn!("Could not record AirDrop history: {error}");
+        }
+    }
+
+    fn record(&mut self, path: PathBuf, outgoing: bool, items: usize) {
         self.history.retain(|entry| entry.path != path || entry.outgoing != outgoing);
         self.history.insert(0, HistoryEntry { path, outgoing, items });
         self.history.truncate(MAX_HISTORY);
     }
 
-    pub(crate) fn identity(&mut self) -> Result<Identity> {
-        if let Some(identity) = &self.identity {
-            return Ok(Identity::from_parts(
-                CertificateDer::from(identity.certificate.clone()),
-                PrivatePkcs8KeyDer::from(identity.private_key.clone()),
-            ));
-        }
-        let identity = Identity::generate()?;
-        self.identity = Some(StoredIdentity {
-            certificate: identity.cert.to_vec(),
-            private_key: identity.key.secret_pkcs8_der().to_vec(),
-        });
-        self.save()?;
-        Ok(identity)
-    }
+    pub(crate) fn identity() -> Result<Identity> { identity_at(&location()?) }
 
     pub(crate) fn trusted(&self, authenticated_fingerprint: Option<&str>) -> bool {
         authenticated_fingerprint.is_some_and(|fingerprint| self.peers.contains_key(fingerprint))
@@ -168,7 +213,7 @@ mod tests {
         let peer = "a".repeat(64);
         profile.enroll(&peer, "My other computer".into())?;
         profile.destination = Some(dir.path().into());
-        profile.remember(dir.path().join("sample.txt"));
+        profile.record(dir.path().join("sample.txt"), false, 1);
         write_at(&path, &profile)?;
         let mut profile = load_at(&path)?;
         assert_eq!(profile.history.len(), 1);
@@ -178,6 +223,51 @@ mod tests {
         profile.revoke(&peer);
         write_at(&path, &profile)?;
         assert!(!load_at(&path)?.trusted(Some(&peer)));
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_history_and_settings_updates_preserve_the_same_identity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("profile.dpapi");
+        let peer = "c".repeat(64);
+        update_at(&path, |profile| profile.enroll(&peer, "Previously trusted".into()))?;
+        let ready = std::sync::Barrier::new(3);
+        let fingerprints = std::thread::scope(|scope| -> Result<Vec<String>> {
+            let send = scope.spawn(|| -> Result<_> {
+                ready.wait();
+                let fingerprint = identity_at(&path)?.fingerprint();
+                update_at(&path, |profile| {
+                    profile.record(dir.path().join("sent.txt"), true, 1);
+                    Ok(())
+                })?;
+                Ok(fingerprint)
+            });
+            let receive = scope.spawn(|| -> Result<_> {
+                ready.wait();
+                let fingerprint = identity_at(&path)?.fingerprint();
+                update_at(&path, |profile| {
+                    profile.record(dir.path().join("received.txt"), false, 1);
+                    Ok(())
+                })?;
+                Ok(fingerprint)
+            });
+            ready.wait();
+            update_at(&path, |profile| {
+                profile.revoke(&peer);
+                profile.destination = Some(dir.path().to_owned());
+                Ok(())
+            })?;
+            Ok(vec![send.join().unwrap()?, receive.join().unwrap()?])
+        })?;
+        assert_eq!(fingerprints[0], fingerprints[1]);
+        assert_eq!(identity_at(&path)?.fingerprint(), fingerprints[0]);
+        let profile = load_at(&path)?;
+        assert_eq!(profile.destination.as_deref(), Some(dir.path()));
+        assert!(!profile.trusted(Some(&peer)));
+        assert_eq!(profile.history.len(), 2);
+        assert!(profile.history.iter().any(|entry| entry.outgoing && entry.path.ends_with("sent.txt")));
+        assert!(profile.history.iter().any(|entry| !entry.outgoing && entry.path.ends_with("received.txt")));
         Ok(())
     }
 }
