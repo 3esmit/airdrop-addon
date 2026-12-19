@@ -76,6 +76,48 @@ fn an_untimed_listener_can_receive_twice_from_the_same_enrolled_identity() -> Re
 }
 
 #[test]
+fn repeating_prompted_receiver_asks_again_after_a_decline() -> Result<()> {
+    use crate::receive_policy::{Decision, Policy, decide};
+
+    let source = tempfile::tempdir()?;
+    let target = tempfile::tempdir()?;
+    let listener = TcpListener::bind("[::1]:0")?;
+    let SocketAddr::V6(address) = listener.local_addr()? else { unreachable!() };
+    let link = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0);
+    let sender = Identity::generate()?;
+    let (_, server) = server()?;
+    let offers = [("one.txt", true), ("two.txt", false), ("three.txt", true)];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    std::thread::scope(|scope| -> Result<()> {
+        let receive = scope.spawn(|| -> Result<()> {
+            for (expected, approve) in offers {
+                let saved = listen_until(&listener, server.clone(), target.path(), None, true,
+                    || Instant::now() < deadline, || Ok(()), |_, filename, _| {
+                        assert_eq!(filename, expected);
+                        assert_eq!(decide(Policy::Ask, true, true), Decision::Ask);
+                        approve
+                    }, |_| Ok(()))?;
+                assert_eq!(saved.is_some(), approve);
+                if let Some(path) = saved {
+                    assert_eq!(std::fs::read(path)?, expected.as_bytes());
+                }
+            }
+            Ok(())
+        });
+        for (name, approve) in offers {
+            let file = source.path().join(name);
+            std::fs::write(&file, name)?;
+            let result = send_with(link, || Ok(vec![address]), &[file], &sender, |_| Some(0));
+            if approve { assert!(result?); } else { assert!(result.is_err()); }
+        }
+        receive.join().unwrap()?;
+        assert_eq!(std::fs::read_dir(target.path())?.count(), 2);
+        assert!(!target.path().join("two.txt").exists());
+        Ok(())
+    })
+}
+
+#[test]
 fn interrupted_upload_does_not_end_a_repeating_receiver() -> Result<()> {
     let source = tempfile::tempdir()?;
     let target = tempfile::tempdir()?;

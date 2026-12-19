@@ -10,7 +10,7 @@ use crate::airdrop;
 use crate::awdl;
 use crate::dialog::{self, Dialog, Wait};
 use crate::profile::Profile;
-use crate::receive_policy::{self, Decision, EVERYONE_WINDOW, Policy, Window};
+use crate::receive_policy::{self, Decision, Policy};
 use crate::{Language, mark_download, validate};
 
 pub(crate) fn choose_destination(profile: &Profile) -> Option<PathBuf> {
@@ -130,36 +130,43 @@ enum ReceiveEvent {
     Finished(usize, Result<()>),
 }
 
-pub(crate) fn automatic_receive(lang: Language, link: awdl::Link, shell_owner: Option<u32>, policy: Policy) -> Result<()> {
+pub(crate) fn receive_session(lang: Language, link: awdl::Link, shell_owner: Option<u32>, policy: Policy) -> Result<()> {
     let t = |en, pt, tr| lang.text(en, pt, tr);
     let mut profile = Profile::load()?;
     let Some(folder) = choose_destination(&profile) else { return Ok(()) };
     let folder = validate(&folder, false)?;
-    let trusted = policy == Policy::Trusted;
-    let explanation = if trusted { t(
-        "Verified trusted devices can send to this folder without a prompt. AirDrop asks before saving offers from other devices.",
-        "Dispositivos confiáveis verificados podem enviar para esta pasta sem confirmação. O AirDrop pede confirmação para outros dispositivos.",
-        "Doğrulanmış güvenilir aygıtlar bu klasöre onaysız gönderebilir. AirDrop diğer aygıtlar için onay ister.",
-    ) } else { t(
-        "Anyone nearby can send files to this folder without a prompt. Receiving stops after 10 minutes or when you choose Stop.",
-        "Qualquer pessoa por perto poderá enviar arquivos a esta pasta sem confirmação. O recebimento termina em 10 minutos ou ao escolher Parar.",
-        "Yakındaki herkes onay olmadan bu klasöre dosya gönderebilir. Alma 10 dakika sonra veya Durdur’u seçtiğinizde biter.",
-    ) };
+    let (title, explanation) = match policy {
+        Policy::Ask => (t("Stay visible and ask", "Ficar visível e pedir confirmação", "Görünür kal ve onay iste"), t(
+            "Nearby devices can see this PC. You approve each transfer. Receiving ends when you choose Stop, Windows locks, the link drops, or the RustyFiles shell exits.",
+            "Dispositivos próximos podem ver este PC. Você confirma cada transferência. O recebimento termina ao escolher Parar, quando o Windows é bloqueado, a conexão cai ou o shell do RustyFiles é fechado.",
+            "Yakındaki aygıtlar bu bilgisayarı görebilir. Her aktarımı siz onaylarsınız. Durdur’u seçtiğinizde, Windows kilitlendiğinde, bağlantı kesildiğinde veya RustyFiles kabuğu kapandığında alma sona erer.",
+        )),
+        Policy::Trusted => (t("Always accept trusted devices", "Aceitar sempre de dispositivos confiáveis", "Güvenilen aygıtları otomatik kabul et"), t(
+            "Verified trusted devices can send to this folder without a prompt. AirDrop asks before saving offers from other devices.",
+            "Dispositivos confiáveis verificados podem enviar para esta pasta sem confirmação. O AirDrop pede confirmação para outros dispositivos.",
+            "Doğrulanmış güvenilir aygıtlar bu klasöre onaysız gönderebilir. AirDrop diğer aygıtlar için onay ister.",
+        )),
+        Policy::Everyone => (t("Auto-accept Everyone for 10 minutes", "Aceitar de todos por 10 minutos", "Herkesi 10 dakika otomatik kabul et"), t(
+            "Anyone nearby can send files to this folder without a prompt. Receiving stops after 10 minutes or when you choose Stop.",
+            "Qualquer pessoa por perto poderá enviar arquivos a esta pasta sem confirmação. O recebimento termina em 10 minutos ou ao escolher Parar.",
+            "Yakındaki herkes onay olmadan bu klasöre dosya gönderebilir. Alma 10 dakika sonra veya Durdur’u seçtiğinizde biter.",
+        )),
+    };
     let detail = format!("{explanation}\n\n{}", folder.display());
-    let title = if trusted { t("Always accept trusted devices", "Aceitar sempre de dispositivos confiáveis", "Güvenilen aygıtları otomatik kabul et") }
-        else { t("Auto-accept Everyone for 10 minutes", "Aceitar de todos por 10 minutos", "Herkesi 10 dakika otomatik kabul et") };
-    if dialog::ask(Dialog { heading: title, detail: &detail, buttons: &[t("Start auto-accept", "Iniciar recebimento automático", "Otomatik almayı başlat")], choices: &[] })?.is_none() {
+    let start = if policy == Policy::Ask { t("Start receiving", "Iniciar recebimento", "Almayı başlat") }
+        else { t("Start auto-accept", "Iniciar recebimento automático", "Otomatik almayı başlat") };
+    if dialog::ask(Dialog { heading: title, detail: &detail, buttons: &[start], choices: &[] })?.is_none() {
         return Ok(());
     }
-    ensure!(receive_policy::windows_unlocked(), "Windows must be unlocked to start AirDrop auto-accept");
+    ensure!(receive_policy::windows_unlocked(), "Windows must be unlocked to start receiving AirDrop");
     ensure!(link.is_current(), "The AirDrop link changed. Reopen AirDrop.");
     let identity = profile.identity()?;
-    let timer = Arc::new(if trusted { Window::until_stopped() } else { Window::new(Instant::now(), EVERYONE_WINDOW) });
-    let status_file = crate::receive_status::StatusFile::publish(&crate::profile::directory()?, timer.end())?;
+    let timer = Arc::new(policy.window(Instant::now()));
+    let status_file = crate::receive_status::StatusFile::publish(&crate::profile::directory()?, policy, timer.end())?;
     let worker_timer = Arc::clone(&timer);
     let (events, inbox) = mpsc::channel();
     let status = format!("{}\n{}", t("Saving received files to", "Salvando arquivos recebidos em", "Alınan dosyaların kaydedileceği klasör"), folder.display());
-    std::thread::Builder::new().name("airdrop-auto-receive".into()).spawn(move || {
+    std::thread::Builder::new().name("airdrop-receive".into()).spawn(move || {
         let mut count = 0usize;
         let received = (|| {
             let owner = shell_owner.map(crate::receive_status::Owner::open).transpose()?;
@@ -175,7 +182,7 @@ pub(crate) fn automatic_receive(lang: Language, link: awdl::Link, shell_owner: O
                 link.is_current()
             };
             let active = || worker_timer.active(Instant::now(), receive_policy::windows_unlocked() && keep_open());
-            let session = airdrop::Receiver { identity: &identity, window: &worker_timer, authenticate_senders: trusted,
+            let session = airdrop::Receiver { identity: &identity, window: &worker_timer, authenticate_senders: policy == Policy::Trusted,
                 repeat: true, keep_open: &keep_open };
             airdrop::receive(&link.alias, link.address, &folder, session,
             |peer, name, fingerprint| {
@@ -234,7 +241,7 @@ pub(crate) fn automatic_receive(lang: Language, link: awdl::Link, shell_owner: O
         finished = dialog::wait(t("Stopping AirDrop", "Encerrando o AirDrop", "AirDrop durduruluyor"), "", &inbox, false)?;
     }
     let Wait::Ready(ReceiveEvent::Finished(count, received)) = finished else { bail!("The AirDrop worker stopped."); };
-    let heading = t("Auto-accept ended", "Recebimento automático encerrado", "Otomatik alma sona erdi");
+    let heading = t("AirDrop receiving ended", "Recebimento do AirDrop encerrado", "AirDrop alımı sona erdi");
     let detail = format!("{}  {count}", t("Transfers received", "Transferências recebidas", "Alınan aktarım sayısı"));
     if count != 0 || received.is_ok() {
         dialog::ask(Dialog { heading, detail: &detail, buttons: &[], choices: &[] })?;

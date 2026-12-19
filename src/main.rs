@@ -12,6 +12,7 @@ mod tls;
 
 use anyhow::{Context, Result, bail, ensure};
 use dialog::{Dialog, Wait};
+use receive_policy::Policy;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
@@ -22,7 +23,7 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::{PCWSTR, w};
-use receive_ui::{automatic_receive, choose_destination, preferences};
+use receive_ui::{choose_destination, preferences, receive_session};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
@@ -30,8 +31,7 @@ enum Action {
     Send(PathBuf),
     SendMany(Vec<PathBuf>),
     Receive(PathBuf),
-    ReceiveTrusted,
-    AutoReceive,
+    ReceiveSession(Policy),
     Preferences,
 }
 
@@ -59,8 +59,9 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<(Action, Langua
                     _ => unreachable!(),
                 };
             }
-            Some("--receive-everyone") if action == Action::Open => action = Action::AutoReceive,
-            Some("--receive-trusted") if action == Action::Open => action = Action::ReceiveTrusted,
+            Some("--receive-everyone") if action == Action::Open => action = Action::ReceiveSession(Policy::Everyone),
+            Some("--receive-trusted") if action == Action::Open => action = Action::ReceiveSession(Policy::Trusted),
+            Some("--receive-prompted") if action == Action::Open => action = Action::ReceiveSession(Policy::Ask),
             Some("--preferences") if action == Action::Open => action = Action::Preferences,
             Some("--shell-owner") if owner.is_none() => {
                 let arg = args.next().context("Missing shell process ID.")?;
@@ -85,6 +86,8 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<(Action, Langua
             _ => bail!("Invalid AirDrop command."),
         }
     }
+    ensure!(action != Action::ReceiveSession(Policy::Ask) || owner.is_some(),
+        "Continuous prompted receiving needs a RustyFiles shell session.");
     Ok((action, language, owner))
 }
 
@@ -111,7 +114,7 @@ impl Drop for Instance {
     fn drop(&mut self) { let _ = unsafe { CloseHandle(self.0) }; }
 }
 
-fn open_ui(lang: Language, link: Option<&awdl::Link>) -> Result<Action> {
+fn open_ui(lang: Language, link: Option<&awdl::Link>, shell: bool) -> Result<Action> {
     let t = |en, pt, tr| lang.text(en, pt, tr);
     let Some(link) = link else {
         let result = dialog::ask(Dialog {
@@ -129,7 +132,8 @@ fn open_ui(lang: Language, link: Option<&awdl::Link>) -> Result<Action> {
     let actions = [
         t("Send files…", "Enviar arquivos…", "Dosyaları gönder…"),
         t("Send a folder…", "Enviar uma pasta…", "Klasör gönder…"),
-        t("Receive and ask…", "Receber com confirmação…", "Onay isteyerek al…"),
+        if shell { t("Stay visible and ask…", "Ficar visível e pedir confirmação…", "Görünür kal ve onay iste…") }
+            else { t("Receive and ask…", "Receber com confirmação…", "Onay isteyerek al…") },
         t("Always accept trusted devices…", "Aceitar sempre de dispositivos confiáveis…", "Güvenilen aygıtları otomatik kabul et…"),
         t("Auto-accept Everyone for 10 minutes…", "Aceitar de todos por 10 minutos…", "Herkesi 10 dakika otomatik kabul et…"),
         t("AirDrop settings", "Configurações do AirDrop", "AirDrop ayarları"),
@@ -137,9 +141,10 @@ fn open_ui(lang: Language, link: Option<&awdl::Link>) -> Result<Action> {
     Ok(match dialog::ask(Dialog { heading: "AirDrop", detail: &caption, buttons: &actions, choices: &[] })? {
         Some((0, _)) => rfd::FileDialog::new().pick_files().map_or(Action::Open, Action::SendMany),
         Some((1, _)) => rfd::FileDialog::new().pick_folder().map_or(Action::Open, Action::Send),
+        Some((2, _)) if shell => Action::ReceiveSession(Policy::Ask),
         Some((2, _)) => choose_destination(&profile::Profile::load()?).map_or(Action::Open, Action::Receive),
-        Some((3, _)) => Action::ReceiveTrusted,
-        Some((4, _)) => Action::AutoReceive,
+        Some((3, _)) => Action::ReceiveSession(Policy::Trusted),
+        Some((4, _)) => Action::ReceiveSession(Policy::Everyone),
         Some((5, _)) => Action::Preferences,
         _ => Action::Open,
     })
@@ -195,7 +200,7 @@ enum Event {
 }
 
 fn transfer(link: awdl::Link, action: Action, shell_owner: Option<u32>, events: &mpsc::Sender<Event>) -> Result<Option<PathBuf>> {
-    use receive_policy::{Decision, Policy};
+    use receive_policy::Decision;
     let (targets, send, policy) = match action {
         Action::Send(file) => (vec![file], true, Policy::Ask),
         Action::SendMany(files) => (files, true, Policy::Ask),
@@ -307,15 +312,14 @@ fn perform(lang: Language, link: awdl::Link, action: Action, shell_owner: Option
 fn run(action: Action, lang: Language, shell_owner: Option<u32>) -> Result<()> {
     let _instance = Instance::acquire()?;
     let links = awdl::links().map_err(|_| anyhow::anyhow!("Windows could not find a ready AWDL link."))?;
-    let action = if action == Action::Open { open_ui(lang, links.first())? } else { action };
+    let action = if action == Action::Open { open_ui(lang, links.first(), shell_owner.is_some())? } else { action };
     if action == Action::Preferences { return preferences(lang); }
     if action == Action::Open { return Ok(()); }
     if links.is_empty() {
-        if open_ui(lang, None)? == Action::Preferences { return preferences(lang); }
+        if open_ui(lang, None, shell_owner.is_some())? == Action::Preferences { return preferences(lang); }
     } else if let Some(link) = choose_link(lang, links)? {
         match action {
-            Action::AutoReceive => automatic_receive(lang, link, shell_owner, receive_policy::Policy::Everyone)?,
-            Action::ReceiveTrusted => automatic_receive(lang, link, shell_owner, receive_policy::Policy::Trusted)?,
+            Action::ReceiveSession(policy) => receive_session(lang, link, shell_owner, policy)?,
             _ => perform(lang, link, action, shell_owner)?,
         }
     }
@@ -364,9 +368,19 @@ mod tests {
     #[test]
     fn trusted_receiving_is_an_explicit_action() -> Result<()> {
         let (action, _, owner) = arguments(["--receive-trusted", "--shell-owner", "4294967295"].into_iter().map(OsString::from))?;
-        assert_eq!(action, Action::ReceiveTrusted);
+        assert_eq!(action, Action::ReceiveSession(Policy::Trusted));
         assert_eq!(owner, Some(u32::MAX));
         assert!(arguments(["--receive-trusted", "--receive-everyone"].into_iter().map(OsString::from)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn repeating_prompted_receiving_requires_an_owner() -> Result<()> {
+        let args = ["--receive-prompted", "--shell-owner", "4294967295"];
+        let (action, _, owner) = arguments(args.into_iter().map(OsString::from))?;
+        assert_eq!(action, Action::ReceiveSession(Policy::Ask));
+        assert_eq!(owner, Some(u32::MAX));
+        assert!(arguments(["--receive-prompted"].into_iter().map(OsString::from)).is_err());
         Ok(())
     }
 

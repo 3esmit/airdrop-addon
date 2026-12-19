@@ -10,6 +10,15 @@ pub(crate) enum Policy {
     Everyone,
 }
 
+impl Policy {
+    pub(crate) fn window(self, now: Instant) -> Window {
+        match self {
+            Self::Everyone => Window::new(now, EVERYONE_WINDOW),
+            Self::Ask | Self::Trusted => Window::until_stopped(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Window {
     end: Option<Instant>,
@@ -80,7 +89,7 @@ mod tests {
     #[test]
     fn everyone_expires_at_a_fixed_deadline() {
         let start = Instant::now();
-        let timer = Window::new(start, EVERYONE_WINDOW);
+        let timer = Policy::Everyone.window(start);
         let end = timer.end().unwrap();
         assert_eq!(decide(Policy::Everyone, timer.active(end - Duration::from_millis(1), true), false), Decision::Accept);
         assert_eq!(decide(Policy::Everyone, timer.active(end, true), false), Decision::Deny);
@@ -88,12 +97,15 @@ mod tests {
 
     #[test]
     fn untimed_window_keeps_running_after_the_everyone_deadline_until_lock_or_stop() {
-        let timer = Window::until_stopped();
-        let later = Instant::now() + EVERYONE_WINDOW + Duration::from_secs(1);
-        assert_eq!(timer.end(), None);
-        assert!(timer.active(later, true));
-        assert!(!timer.active(later, false));
-        assert!(!timer.active(later, true));
+        let now = Instant::now();
+        let later = now + EVERYONE_WINDOW + Duration::from_secs(1);
+        for policy in [Policy::Ask, Policy::Trusted] {
+            let timer = policy.window(now);
+            assert_eq!(timer.end(), None);
+            assert!(timer.active(later, true));
+            assert!(!timer.active(later, false));
+            assert!(!timer.active(later, true));
+        }
         let timer = Window::until_stopped();
         timer.stop();
         assert!(!timer.active(later, true));
