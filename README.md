@@ -1,6 +1,6 @@
 # AirDrop add-on for RustyFiles
 
-Send and receive one file using the built-in AirDrop picker on an iPhone and an active Apple Wireless Direct Link (AWDL) on Windows. Built for [RustyFiles](https://github.com/gelenmedya/rustyfiles). The application also opens on its own.
+Send and receive files and folders using the built-in AirDrop picker on an iPhone and an active Apple Wireless Direct Link (AWDL) on Windows. Built for [RustyFiles](https://github.com/gelenmedya/rustyfiles). The application also opens on its own.
 
 ## Requirements
 

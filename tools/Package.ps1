@@ -22,7 +22,7 @@ $manifest = @{ addons = @(@{
     by = 'community'
     author = '3esmit'
     experimental = $true
-    summary = 'Send and receive one file via an existing AirDrop link.'
+    summary = 'Send and receive files and folders via an existing AirDrop link.'
     description = 'Requires an active AWDL bridge. Installing this add-on does not install a driver.'
     usage = 'Enable the experimental AirDrop context menu switch, or choose Open to use the add-on directly.'
     files = @{ x64 = @{ url = $file.FullName; size = $file.Length; sha256 = $sha256 } }
