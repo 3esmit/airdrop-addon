@@ -16,7 +16,19 @@ Send and receive one file using the built-in AirDrop picker on an iPhone and an 
 4. With the bridge ready, right-click a single local file and choose **Send via AirDrop (preview)…**, or right-click empty space in a local folder and choose **Receive via AirDrop (preview)…**. Opening a menu only checks the local interface and installed add-on.
 5. Unlock the iPhone and choose **Everyone for 10 Minutes**. For iPhone → Windows, select **RustyFiles** in the iPhone's Share → AirDrop picker and accept the file on Windows.
 
-This preview handles one regular file up to 512 MiB. Receiving advertises the PC for up to 60 seconds while waiting for an offer. Device names are unverified. Only accept expected offers. The application marks received files as downloaded and gives duplicates a new name. Contacts Only, folders and batches are outside this preview. The app displays its controls in English, Portuguese and Turkish. Native dialogs use the Windows system theme.
+The 0.2 preview supports files and folders, with up to 64 selected roots and 512 MiB of file data per transfer. A group is saved together in a new folder. The application marks received files as downloaded and gives duplicate destinations a new name. The app displays its controls in English, Portuguese and Turkish. Native dialogs use the Windows system theme.
+
+## Receiving and trusted devices
+
+Open **AirDrop settings** in the add-on to choose the receive folder, see transfer history, or manage trusted fingerprints. For enrollment, export the other add-on's public fingerprint and compare it with the value shown directly on that device. The current Windows user protects both the local identity and the trust list through DPAPI.
+
+- **Receive and ask** waits for one offer for up to 60 seconds.
+- **Always accept trusted devices** accepts a sender that proves possession of its explicitly enrolled certificate key. A missing or changed certificate requires a prompt.
+- **Auto-accept Everyone for 10 minutes** asks for explicit confirmation of the destination. Its countdown applies to that session. Stopping the session, locking Windows, or closing the owning shell ends admission. An already accepted transfer has a separate transfer deadline.
+
+**Native Apple Contacts Only is unavailable.** Local fingerprint trust applies to authenticated peers. It does not authorize an Apple Account or match Apple contacts.
+
+On the [receive policies branch](https://github.com/3esmit/rustyfiles/tree/feature/airdrop-receive-policies), the dock's AirDrop controls can also open and stop the explicit Everyone session when RustyFiles runs as the replacement shell. The existing AWDL provider is still required. The current dedicated MT7925 driver does not give that card a simultaneous router connection.
 
 ## Wi-Fi and AirDrop in the dock
 

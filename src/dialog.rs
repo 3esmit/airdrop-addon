@@ -27,6 +27,8 @@ struct Callback<'a, T> {
     cancellable: bool,
     has_choices: bool,
     deadline: Option<Instant>,
+    countdown: Option<(Instant, u64, &'a str)>,
+    stop: Option<&'a str>,
 }
 
 unsafe extern "system" fn callback<T>(
@@ -66,6 +68,15 @@ unsafe extern "system" fn callback<T>(
                 if let Some(result) = result {
                     state.result = Some(result);
                     send(TDM_CLICK_BUTTON, DISMISS as usize, 0);
+                    return HRESULT(0);
+                }
+            }
+            if let Some((end, seconds, label)) = &mut state.countdown {
+                let remaining = end.saturating_duration_since(Instant::now()).as_secs();
+                if *seconds != remaining {
+                    *seconds = remaining;
+                    let text = wide(&format!("{label}\n{:02}:{:02}", remaining / 60, remaining % 60));
+                    send(TDM_SET_ELEMENT_TEXT, TDE_CONTENT.0 as usize, text.as_ptr() as isize);
                 }
             }
         }
@@ -91,9 +102,13 @@ fn show<T>(dialog: Dialog<'_>, state: &mut Callback<'_, T>) -> windows::core::Re
         pszButtonText: PCWSTR(s.as_ptr()),
     }).collect::<Vec<_>>();
     let mut buttons = make_buttons(&button_text, FIRST);
+    let stop_text = state.stop.map(wide);
     if state.waiting.is_some() && !state.cancellable {
         // The hidden button lets the timer dismiss the dialog once the worker finishes.
         buttons.push(TASKDIALOG_BUTTON { nButtonID: DISMISS, pszButtonText: w!("OK") });
+    }
+    if let Some(text) = &stop_text {
+        buttons.push(TASKDIALOG_BUTTON { nButtonID: DISMISS, pszButtonText: PCWSTR(text.as_ptr()) });
     }
     let radio = make_buttons(&radio_text, FIRST);
     let mut flags = TDF_SIZE_TO_CONTENT;
@@ -105,7 +120,7 @@ fn show<T>(dialog: Dialog<'_>, state: &mut Callback<'_, T>) -> windows::core::Re
     let config = TASKDIALOGCONFIG {
         cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
         dwFlags: flags,
-        dwCommonButtons: if state.cancellable { TDCBF_CANCEL_BUTTON } else { TASKDIALOG_COMMON_BUTTON_FLAGS(0) },
+        dwCommonButtons: if state.cancellable && state.stop.is_none() { TDCBF_CANCEL_BUTTON } else { TASKDIALOG_COMMON_BUTTON_FLAGS(0) },
         pszWindowTitle: w!("AirDrop"),
         pszMainInstruction: PCWSTR(heading.as_ptr()),
         pszContent: PCWSTR(detail.as_ptr()),
@@ -128,13 +143,22 @@ pub fn ask(dialog: Dialog<'_>) -> windows::core::Result<Option<(usize, Option<us
 }
 
 pub fn ask_until(dialog: Dialog<'_>, deadline: Option<Instant>) -> windows::core::Result<Option<(usize, Option<usize>)>> {
-    let mut state = Callback::<()> { waiting: None, result: None, cancellable: true, has_choices: !dialog.choices.is_empty(), deadline };
+    let mut state = Callback::<()> { waiting: None, result: None, cancellable: true, has_choices: !dialog.choices.is_empty(), deadline, countdown: None, stop: None };
     let (button, radio) = show(dialog, &mut state)?;
     Ok((button >= FIRST).then(|| ((button - FIRST) as usize, (radio >= FIRST).then(|| (radio - FIRST) as usize))))
 }
 
 pub fn wait<T>(heading: &str, detail: &str, receiver: &Receiver<T>, cancellable: bool) -> windows::core::Result<Wait<T>> {
-    let mut state = Callback { waiting: Some(receiver), result: None, cancellable, has_choices: false, deadline: None };
+    let mut state = Callback { waiting: Some(receiver), result: None, cancellable, has_choices: false, deadline: None, countdown: None, stop: None };
+    show(Dialog { heading, detail, buttons: &[], choices: &[] }, &mut state)?;
+    Ok(state.result.unwrap_or(Wait::Cancelled))
+}
+
+pub(crate) fn wait_countdown<T>(
+    heading: &str, detail: &str, receiver: &Receiver<T>, end: Instant, stop: &str,
+) -> windows::core::Result<Wait<T>> {
+    let mut state = Callback { waiting: Some(receiver), result: None, cancellable: true, has_choices: false,
+        deadline: None, countdown: Some((end, u64::MAX, detail)), stop: Some(stop) };
     show(Dialog { heading, detail, buttons: &[], choices: &[] }, &mut state)?;
     Ok(state.result.unwrap_or(Wait::Cancelled))
 }

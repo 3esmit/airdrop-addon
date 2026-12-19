@@ -1,14 +1,13 @@
-//! One explicitly requested transfer over an existing Apple Wireless Direct Link.
-//! No background listener, contacts, or persistent identity. An unverified device
+//! User-initiated transfers over an existing Apple Wireless Direct Link. An unverified device
 //! name is only a hint for the user. Pin the receiver across discovery and the
 //! transfer. Only the TLS connection carrying an accepted offer may upload.
 
+mod batch;
 mod cpio;
 mod dvzip;
 mod http;
 mod messages;
 
-use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, SocketAddrV6, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -81,6 +80,24 @@ impl Drop for Discovery {
     }
 }
 
+pub(crate) struct Identity {
+    pub(crate) cert: CertificateDer<'static>,
+    pub(crate) key: PrivatePkcs8KeyDer<'static>,
+}
+
+impl Identity {
+    pub(crate) fn from_parts(cert: CertificateDer<'static>, key: PrivatePkcs8KeyDer<'static>) -> Self {
+        Self { cert, key }
+    }
+
+    pub(crate) fn fingerprint(&self) -> String { crate::tls::fingerprint(&self.cert) }
+
+    pub(crate) fn generate() -> Result<Self> {
+        let (_, cert, key) = credentials()?;
+        Ok(Self::from_parts(cert, key))
+    }
+}
+
 fn credentials() -> Result<(String, CertificateDer<'static>, PrivatePkcs8KeyDer<'static>)> {
     let key = rcgen::generate_simple_self_signed(vec!["rustyfiles.local".to_owned()])?;
     let cert = key.cert.der().clone();
@@ -136,8 +153,8 @@ impl Write for Incoming {
 }
 
 /// The callback runs on the calling worker, before even the file name leaves the PC.
-pub fn send(adapter: &str, link: SocketAddrV6, path: &Path, confirm: impl FnOnce(&[String]) -> Option<usize>) -> Result<bool> {
-    send_to(link, || Discovery::on(adapter, link)?.find(link), path, confirm)
+pub(crate) fn send(adapter: &str, link: SocketAddrV6, files: &[PathBuf], identity: &Identity, confirm: impl FnOnce(&[String]) -> Option<usize>) -> Result<bool> {
+    send_with(link, || Discovery::on(adapter, link)?.find(link), files, identity, confirm)
 }
 
 async fn connect_from(link: SocketAddrV6, peer: SocketAddrV6) -> Result<TcpStream> {
@@ -152,26 +169,27 @@ async fn connect_from(link: SocketAddrV6, peer: SocketAddrV6) -> Result<TcpStrea
     Ok(stream)
 }
 
+#[cfg(test)]
 fn send_to(
     link: SocketAddrV6, find: impl FnOnce() -> Result<Vec<SocketAddrV6>>, path: &Path,
     confirm: impl FnOnce(&[String]) -> Option<usize>,
 ) -> Result<bool> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    send_with(link, find, &[path.to_owned()], &Identity::generate()?, confirm)
+}
 
-    let name = path.file_name().and_then(|s| s.to_str()).filter(|n| cpio::valid_name(n)).context("Invalid file name")?;
-    // Open the selection once, before discovery. FILE_SHARE_READ prevents replacement
-    // during the prompts. FILE_FLAG_OPEN_REPARSE_POINT keeps the last component literal.
-    let mut file = File::options().read(true).share_mode(1).custom_flags(0x0020_0000).open(path)?;
-    let meta = file.metadata()?;
-    ensure!(meta.is_file() && meta.file_attributes() & 0x400 == 0 && meta.len() <= cpio::MAX_FILE, "AirDrop supports one regular file up to 512 MiB");
+fn send_with(
+    link: SocketAddrV6, find: impl FnOnce() -> Result<Vec<SocketAddrV6>>, files: &[PathBuf], identity: &Identity,
+    confirm: impl FnOnce(&[String]) -> Option<usize>,
+) -> Result<bool> {
+    let selection = batch::Selection::open(files)?;
     let peers = find()?;
-    let (id, cert, key) = credentials()?;
+    let id = identity.fingerprint();
     let connect = |peer: SocketAddrV6, discovery: bool| -> Result<_> {
         let builder = ClientConfig::builder_with_provider(crate::tls::provider())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous().with_custom_certificate_verifier(Arc::new(AnyCert::new()));
         let config = if discovery { builder.with_no_client_auth() } else {
-            builder.with_client_auth_cert(vec![cert.clone()], key.clone_key().into())?
+            builder.with_client_auth_cert(vec![identity.cert.clone()], identity.key.clone_key().into())?
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build()?;
         let tcp = runtime.block_on(connect_from(link, peer))?;
@@ -208,14 +226,14 @@ fn send_to(
         "Two AirDrop receivers have the same name. Leave only the intended one visible.");
     let (mut transfer, fingerprint) = connect(*peer, false)?;
     ensure!(&fingerprint == pinned, "AirDrop device changed");
-    let (transfer_id, body) = messages::ask(&id, name, meta.len())?;
+    let (transfer_id, body) = messages::ask_items(&id[..12], &selection.items)?;
     write!(transfer.get_mut(), "POST /Ask HTTP/1.1\r\nUser-Agent: AirDrop/1.0\r\nConnection: keep-alive\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n")?;
     http::write_chunked(transfer.get_mut(), |out| Ok(out.write_all(&body)?))?;
     response(&mut transfer)?;
-    write!(transfer.get_mut(), "POST /Upload HTTP/1.1\r\nUser-Agent: AirDrop/1.0\r\nTransferID: {transfer_id}\r\nTotalBytes: {}\r\nConnection: keep-alive\r\nContent-Type: application/x-cpio\r\nTransfer-Encoding: chunked\r\n\r\n", meta.len())?;
+    write!(transfer.get_mut(), "POST /Upload HTTP/1.1\r\nUser-Agent: AirDrop/1.0\r\nTransferID: {transfer_id}\r\nTotalBytes: {}\r\nConnection: keep-alive\r\nContent-Type: application/x-cpio\r\nTransfer-Encoding: chunked\r\n\r\n", selection.size)?;
     http::write_chunked(transfer.get_mut(), |out| {
         let mut gzip = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
-        cpio::pack(&mut gzip, name, &mut file)?;
+        selection.write(&mut gzip)?;
         gzip.finish()?;
         Ok(())
     })?;
@@ -232,37 +250,71 @@ fn receiver_address(mut link: SocketAddrV6) -> SocketAddrV6 {
 
 /// Listen for one offer. The caller confirms a sender and file name, then marks
 /// the completed temporary file as downloaded before it gets its final name.
-pub fn receive(
-    adapter: &str, link: SocketAddrV6, folder: &Path, confirm: impl FnOnce(&str, &str) -> bool,
-    mark: impl FnOnce(&Path) -> Result<()>,
-) -> Result<Option<PathBuf>> {
+pub(crate) struct Receiver<'a> {
+    pub(crate) identity: &'a Identity,
+    pub(crate) window: &'a crate::receive_policy::Window,
+    pub(crate) authenticate_senders: bool,
+    pub(crate) repeat: bool,
+    pub(crate) keep_open: &'a dyn Fn() -> bool,
+}
+
+pub(crate) fn receive(
+    adapter: &str, link: SocketAddrV6, folder: &Path, session: Receiver<'_>,
+    mut confirm: impl FnMut(&str, &str, Option<&str>) -> bool,
+    mark: impl Fn(&Path) -> Result<()>, mut saved: impl FnMut(PathBuf) -> Result<()>,
+) -> Result<()> {
+    let active = || session.window.active(Instant::now(), crate::receive_policy::windows_unlocked() && (session.keep_open)());
+    if !active() { return Ok(()); }
     let discovery = Discovery::on(adapter, link)?;
     let listener = TcpListener::bind(receiver_address(link)).context("AirDrop could not listen on TCP port 8770")?;
-    let (id, config) = server()?;
+    let (id, config) = server_for(session.identity, session.authenticate_senders)?;
     let flags = FLAGS.to_string();
     let service = ServiceInfo::new(SERVICE, &id, &format!("{id}.local."), IpAddr::V6(*link.ip()),
         listener.local_addr()?.port(), &[("flags", flags.as_str())][..])?;
     // Peers are only on our channel during some availability windows. Each
     // registration sends an announcement and repeats it a second later.
     let mut next = Instant::now();
-    let result = listen(listener, config, folder, || {
+    let mut announce = || {
         if Instant::now() >= next {
             discovery.0.register(service.clone())?;
             next = Instant::now() + Duration::from_secs(2);
         }
         Ok(())
-    }, confirm, mark);
+    };
+    let result = (|| {
+        while active() {
+            let result = listen_until(&listener, config.clone(), folder, session.window.end(),
+                &active, &mut announce, &mut confirm, &mark);
+            match result {
+                Ok(Some(path)) => saved(path)?,
+                Ok(None) => {}
+                Err(_) if !active() => break,
+                Err(err) => return Err(err),
+            }
+            if !session.repeat { break; }
+        }
+        Ok(())
+    })();
     let _ = discovery.0.unregister(service.get_fullname());
     result
 }
 
+#[cfg(test)]
 fn server() -> Result<(String, Arc<ServerConfig>)> {
-    let (id, cert, key) = credentials()?;
-    let config = ServerConfig::builder_with_provider(crate::tls::provider())
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key.into())?;
-    Ok((id, Arc::new(config)))
+    server_for(&Identity::generate()?, false)
+}
+
+fn server_for(identity: &Identity, authenticate_senders: bool) -> Result<(String, Arc<ServerConfig>)> {
+    let builder = ServerConfig::builder_with_provider(crate::tls::provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
+    // This proves possession of a key. Trust comes from an exact locally enrolled fingerprint.
+    let builder = if authenticate_senders {
+        builder.with_client_cert_verifier(Arc::new(AnyCert::optional_client()))
+    } else {
+        builder.with_no_client_auth()
+    };
+    let config = builder.with_single_cert(vec![identity.cert.clone()], identity.key.clone_key().into())?;
+    Ok((identity.fingerprint()[..12].to_owned(), Arc::new(config)))
 }
 
 fn reply(out: &mut impl Write, status: &str, body: &[u8]) -> Result<()> {
@@ -312,15 +364,27 @@ fn accept(
     bail!("AirDrop timed out")
 }
 
+#[cfg(test)]
 fn listen(
-    listener: TcpListener, config: Arc<ServerConfig>, folder: &Path, mut announce: impl FnMut() -> Result<()>,
-    confirm: impl FnOnce(&str, &str) -> bool, mark: impl FnOnce(&Path) -> Result<()>,
+    listener: TcpListener, config: Arc<ServerConfig>, folder: &Path, announce: impl FnMut() -> Result<()>,
+    confirm: impl FnOnce(&str, &str) -> bool, mark: impl Fn(&Path) -> Result<()>,
 ) -> Result<Option<PathBuf>> {
-    let deadline = Instant::now() + WAIT;
+    listen_until(&listener, config, folder, Instant::now() + WAIT, || true, announce,
+        |device, file, _| confirm(device, file), mark)
+}
+
+fn listen_until(
+    listener: &TcpListener, config: Arc<ServerConfig>, folder: &Path, deadline: Instant,
+    active: impl Fn() -> bool, mut announce: impl FnMut() -> Result<()>,
+    confirm: impl FnOnce(&str, &str, Option<&str>) -> bool, mark: impl Fn(&Path) -> Result<()>,
+) -> Result<Option<PathBuf>> {
     listener.set_nonblocking(true)?;
     let mut idle = None;
     loop {
-        let mut input = accept(&listener, &config, deadline, &mut idle, &mut announce)?;
+        let mut input = accept(listener, &config, deadline, &mut idle, || {
+            ensure!(active(), "AirDrop receive session ended");
+            announce()
+        })?;
         // Some clients close the discovery connection without making a request.
         let Ok(head) = http::read_head(&mut input) else {
             log::info!("AirDrop connection ended before a complete HTTP request");
@@ -364,16 +428,18 @@ fn listen(
         };
         ensure!(Instant::now() < deadline, "AirDrop timed out");
         drop(idle);
-        drop(listener);
         log::info!("AirDrop file offered");
-        if !confirm(&offer.device, &offer.name) {
+        let fingerprint = input.get_ref().conn.peer_certificates()
+            .and_then(|chain| chain.first()).map(crate::tls::fingerprint);
+        if !active() || !confirm(&offer.device, &offer.name, fingerprint.as_deref()) || !active() {
             reply(input.get_mut(), "403 Forbidden", &[])?;
             return Ok(None);
         }
         // Keep the same reader: the sender may already have pipelined the upload.
         // Approval never carries over to another connection, even from the same IP.
         let socket = &mut input.get_mut().sock;
-        socket.1 = None;
+        // Finish an already accepted transfer after visibility expires, with a separate deadline.
+        socket.1 = Some(Instant::now() + Duration::from_secs(600));
         socket.0.set_read_timeout(Some(WAIT))?;
         respond(input.get_mut(), "200 OK", &messages::reply()?, true)?;
         let head = http::read_head(&mut input)?;
@@ -389,6 +455,28 @@ fn listen(
         }
         log::info!("AirDrop upload accepted, DVZip={dvzip}");
         allow_body(input.get_mut(), &head)?;
+        if let Some(items) = &offer.batch {
+            let stage = tempfile::tempdir_in(folder)?;
+            let body = http::read_body(&mut input, &head, batch::ARCHIVE_LIMIT)?;
+            let left = if dvzip {
+                let mut decoder = dvzip::Decoder::new(body);
+                batch::extract(&mut decoder, items, &stage, &mark)?;
+                decoder.finish()?.left
+            } else {
+                let mut gzip = flate2::bufread::GzDecoder::new(BufReader::new(body));
+                batch::extract(&mut gzip, items, &stage, &mark)?;
+                cpio::check_padding(&mut gzip)?;
+                let remainder = gzip.into_inner();
+                ensure!(remainder.buffer().is_empty(), "Extra data after AirDrop archive");
+                remainder.get_ref().left
+            };
+            ensure!(left == 0, "AirDrop upload length does not match the archive");
+            let path = batch::publish(&stage, folder)?;
+            if let Err(error) = reply(input.get_mut(), "200 OK", &[]) {
+                log::warn!("AirDrop batch saved, sender acknowledgement failed: {error}");
+            }
+            return Ok(Some(path));
+        }
         let mut tmp = tempfile::NamedTempFile::new_in(folder)?;
         let body = http::read_body(&mut input, &head, cpio::MAX_FILE + CONTROL_LIMIT)?;
         // A phone can wait for our 200 before sending the final HTTP chunk.

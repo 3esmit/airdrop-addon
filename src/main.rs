@@ -4,6 +4,10 @@ mod airdrop;
 mod awdl;
 mod ble;
 mod dialog;
+mod profile;
+mod receive_policy;
+mod receive_status;
+mod receive_ui;
 mod tls;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -18,23 +22,50 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::{PCWSTR, w};
+use receive_ui::{automatic_receive, choose_destination, preferences};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Open,
     Send(PathBuf),
+    SendMany(Vec<PathBuf>),
     Receive(PathBuf),
+    ReceiveTrusted(PathBuf),
+    AutoReceive,
+    Preferences,
 }
 
-fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<(Action, Language)> {
+fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<(Action, Language, Option<u32>)> {
     let mut action = Action::Open;
     let mut language = Language::English;
+    let mut owner = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--send" | "--receive") if action == Action::Open => {
                 let path = PathBuf::from(args.next().context("Provide a file or folder path.")?);
                 ensure!(path.is_absolute(), "Provide an absolute file or folder path.");
                 action = if arg == "--send" { Action::Send(path) } else { Action::Receive(path) };
+            }
+            Some("--send") if matches!(action, Action::Send(_) | Action::SendMany(_)) => {
+                let path = PathBuf::from(args.next().context("Provide a file or folder path.")?);
+                ensure!(path.is_absolute(), "Provide an absolute file or folder path.");
+                action = match action {
+                    Action::Send(first) => Action::SendMany(vec![first, path]),
+                    Action::SendMany(mut files) => {
+                        ensure!(files.len() < 64, "Select at most 64 AirDrop items.");
+                        files.push(path);
+                        Action::SendMany(files)
+                    }
+                    _ => unreachable!(),
+                };
+            }
+            Some("--receive-everyone") if action == Action::Open => action = Action::AutoReceive,
+            Some("--preferences") if action == Action::Open => action = Action::Preferences,
+            Some("--shell-owner") if owner.is_none() => {
+                let arg = args.next().context("Missing shell process ID.")?;
+                let pid = arg.to_str().context("Invalid shell process ID.")?.parse::<u32>()?;
+                ensure!(pid != 0 && pid != std::process::id(), "Invalid shell process ID.");
+                owner = Some(pid);
             }
             Some("--lang") => {
                 let code = args.next().context("Missing language code.")?;
@@ -53,7 +84,7 @@ fn arguments(mut args: impl Iterator<Item = OsString>) -> Result<(Action, Langua
             _ => bail!("Invalid AirDrop command."),
         }
     }
-    Ok((action, language))
+    Ok((action, language, owner))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,22 +113,33 @@ impl Drop for Instance {
 fn open_ui(lang: Language, link: Option<&awdl::Link>) -> Result<Action> {
     let t = |en, pt, tr| lang.text(en, pt, tr);
     let Some(link) = link else {
-        dialog::ask(Dialog {
+        let result = dialog::ask(Dialog {
             heading: t("AirDrop link unavailable", "Conexão AirDrop indisponível", "AirDrop bağlantısı kullanılamıyor"),
             detail: t(
                 "Start a compatible AWDL bridge and reopen AirDrop. See the add-on documentation for the experimental Windows radio setup.",
                 "Inicie uma ponte AWDL compatível e reabra o AirDrop. Consulte a documentação do complemento para configurar o rádio experimental no Windows.",
                 "Uyumlu bir AWDL köprüsü başlatın ve AirDrop’u yeniden açın. Windows için deneysel radyo kurulumu eklenti belgelerinde açıklanır.",
             ),
-            buttons: &[], choices: &[],
+            buttons: &[t("AirDrop settings", "Configurações do AirDrop", "AirDrop ayarları")], choices: &[],
         })?;
-        return Ok(Action::Open);
+        return Ok(if result.is_some() { Action::Preferences } else { Action::Open });
     };
     let caption = format!("{}\n{}", t("Connected via", "Conectado via", "Bağlı arabirim"), link.alias);
-    let actions = [t("Send a file…", "Enviar arquivo…", "Dosya gönder…"), t("Receive into a folder…", "Receber em uma pasta…", "Klasöre al…")];
+    let actions = [
+        t("Send files…", "Enviar arquivos…", "Dosyaları gönder…"),
+        t("Send a folder…", "Enviar uma pasta…", "Klasör gönder…"),
+        t("Receive and ask…", "Receber com confirmação…", "Onay isteyerek al…"),
+        t("Always accept trusted devices…", "Aceitar sempre de dispositivos confiáveis…", "Güvenilen aygıtları otomatik kabul et…"),
+        t("Auto-accept Everyone for 10 minutes…", "Aceitar de todos por 10 minutos…", "Herkesi 10 dakika otomatik kabul et…"),
+        t("AirDrop settings", "Configurações do AirDrop", "AirDrop ayarları"),
+    ];
     Ok(match dialog::ask(Dialog { heading: "AirDrop", detail: &caption, buttons: &actions, choices: &[] })? {
-        Some((0, _)) => rfd::FileDialog::new().pick_file().map_or(Action::Open, Action::Send),
-        Some((1, _)) => rfd::FileDialog::new().pick_folder().map_or(Action::Open, Action::Receive),
+        Some((0, _)) => rfd::FileDialog::new().pick_files().map_or(Action::Open, Action::SendMany),
+        Some((1, _)) => rfd::FileDialog::new().pick_folder().map_or(Action::Open, Action::Send),
+        Some((2, _)) => choose_destination(&profile::Profile::load()?).map_or(Action::Open, Action::Receive),
+        Some((3, _)) => choose_destination(&profile::Profile::load()?).map_or(Action::Open, Action::ReceiveTrusted),
+        Some((4, _)) => Action::AutoReceive,
+        Some((5, _)) => Action::Preferences,
         _ => Action::Open,
     })
 }
@@ -127,7 +169,7 @@ fn validate(path: &Path, send: bool) -> Result<PathBuf> {
     let meta = path.symlink_metadata()?;
     // Reject symlinks, cloud placeholders and other reparse points.
     ensure!(meta.file_attributes() & 0x400 == 0, "Choose a regular local file or folder.");
-    ensure!(if send { meta.is_file() } else { meta.is_dir() }, "Choose a regular local file or folder.");
+    ensure!(meta.is_dir() || (send && meta.is_file()), "Choose a regular local file or folder.");
     let root = volume(path)?;
     let canonical = path.canonicalize()?;
     volume(&canonical)?;
@@ -151,13 +193,19 @@ enum Event {
     Done(Result<Option<PathBuf>>),
 }
 
-fn transfer(link: awdl::Link, action: Action, events: &mpsc::Sender<Event>) -> Result<Option<PathBuf>> {
-    let (path, send) = match action {
-        Action::Send(file) => (file, true),
-        Action::Receive(folder) => (folder, false),
-        Action::Open => return Ok(None),
+fn transfer(link: awdl::Link, action: Action, shell_owner: Option<u32>, events: &mpsc::Sender<Event>) -> Result<Option<PathBuf>> {
+    use receive_policy::{Decision, Policy};
+    let (targets, send, policy) = match action {
+        Action::Send(file) => (vec![file], true, Policy::Ask),
+        Action::SendMany(files) => (files, true, Policy::Ask),
+        Action::Receive(folder) => (vec![folder], false, Policy::Ask),
+        Action::ReceiveTrusted(folder) => (vec![folder], false, Policy::Trusted),
+        _ => return Ok(None),
     };
-    let path = validate(&path, send)?;
+    let mut profile = profile::Profile::load()?;
+    let identity = profile.identity()?;
+    let paths = targets.iter().map(|path| validate(path, send)).collect::<Result<Vec<_>>>()?;
+    let path = paths.first().context("Choose an AirDrop item.")?;
     ensure!(link.is_current(), "The AirDrop link changed. Reopen AirDrop.");
     let confirm = |peers: &[String], name: &str| {
         let (reply, answer) = mpsc::sync_channel(1);
@@ -168,24 +216,48 @@ fn transfer(link: awdl::Link, action: Action, events: &mpsc::Sender<Event>) -> R
     };
     if send {
         let wake = ble::airdrop_wake().ok();
-        let name = path.file_name().and_then(OsStr::to_str).context("Invalid file name.")?;
-        let sent = airdrop::send(&link.alias, link.address, &path, |peers| {
+        let picked = paths.iter().take(5).map(|path| path.file_name().and_then(OsStr::to_str).context("Invalid file name."))
+            .collect::<Result<Vec<_>>>()?.join("\n");
+        let picked = if paths.len() <= 5 { picked } else { format!("{picked}\n+{}", paths.len() - 5) };
+        let sent = airdrop::send(&link.alias, link.address, &paths, &identity, |peers| {
             drop(wake);
-            confirm(peers, name)
+            confirm(peers, &picked)
         })?;
-        Ok(sent.then_some(path))
+        if sent {
+            profile.record(path.clone(), true, paths.len());
+            if let Err(error) = profile.save() { log::warn!("Could not record AirDrop history: {error}"); }
+        }
+        Ok(sent.then(|| path.clone()))
     } else {
-        airdrop::receive(&link.alias, link.address, &path,
-            |peer, name| confirm(&[peer.to_owned()], name).is_some(), mark_download)
+        let timer = receive_policy::Window::new(Instant::now(), Duration::from_secs(60));
+        let mut saved = None;
+        let owner = shell_owner.map(receive_status::Owner::open).transpose()?;
+        let keep_open = || owner.as_ref().is_none_or(|owner| owner.running());
+        let authenticate_senders = policy == Policy::Trusted;
+        let session = airdrop::Receiver { identity: &identity, window: &timer, authenticate_senders, repeat: false, keep_open: &keep_open };
+        airdrop::receive(&link.alias, link.address, &path, session,
+            |peer, name, fingerprint| {
+                let live = timer.active(Instant::now(), receive_policy::windows_unlocked()) && link.is_current();
+                match receive_policy::decide(policy, live, profile.trusted(fingerprint)) {
+                    Decision::Accept => true,
+                    Decision::Ask => confirm(&[peer.to_owned()], name).is_some(),
+                    Decision::Deny => false,
+                }
+            }, mark_download, |file| { saved = Some(file); Ok(()) })?;
+        if let Some(file) = &saved {
+            profile.remember(file.clone());
+            if let Err(error) = profile.save() { log::warn!("Could not record AirDrop history: {error}"); }
+        }
+        Ok(saved)
     }
 }
 
-fn perform(lang: Language, link: awdl::Link, action: Action) -> Result<()> {
+fn perform(lang: Language, link: awdl::Link, action: Action, shell_owner: Option<u32>) -> Result<()> {
     let t = |en, pt, tr| lang.text(en, pt, tr);
     let (send, destination) = match &action {
-        Action::Send(_) => (true, None),
-        Action::Receive(path) => (false, Some(path.clone())),
-        Action::Open => return Ok(()),
+        Action::Send(_) | Action::SendMany(_) => (true, None),
+        Action::Receive(path) | Action::ReceiveTrusted(path) => (false, Some(path.clone())),
+        _ => return Ok(()),
     };
     let waiting = if send {
         t("Looking for nearby devices…", "Procurando dispositivos próximos…", "Yakındaki aygıtlar aranıyor…")
@@ -194,7 +266,7 @@ fn perform(lang: Language, link: awdl::Link, action: Action) -> Result<()> {
     };
     let (events, inbox) = mpsc::channel();
     std::thread::Builder::new().name("airdrop-transfer".into()).spawn(move || {
-        let result = transfer(link, action, &events);
+        let result = transfer(link, action, shell_owner, &events);
         let _ = events.send(Event::Done(result));
     })?;
     let event = match dialog::wait(waiting, "", &inbox, true)? {
@@ -233,22 +305,27 @@ fn perform(lang: Language, link: awdl::Link, action: Action) -> Result<()> {
     Ok(())
 }
 
-fn run(action: Action, lang: Language) -> Result<()> {
+fn run(action: Action, lang: Language, shell_owner: Option<u32>) -> Result<()> {
     let _instance = Instance::acquire()?;
     let links = awdl::links().map_err(|_| anyhow::anyhow!("Windows could not find a ready AWDL link."))?;
     let action = if action == Action::Open { open_ui(lang, links.first())? } else { action };
+    if action == Action::Preferences { return preferences(lang); }
     if action == Action::Open { return Ok(()); }
     if links.is_empty() {
-        open_ui(lang, None)?;
+        if open_ui(lang, None)? == Action::Preferences { return preferences(lang); }
     } else if let Some(link) = choose_link(lang, links)? {
-        perform(lang, link, action)?;
+        if action == Action::AutoReceive {
+            automatic_receive(lang, link, shell_owner)?;
+        } else {
+            perform(lang, link, action, shell_owner)?;
+        }
     }
     Ok(())
 }
 
 fn main() {
     let (result, lang) = match arguments(std::env::args_os().skip(1)) {
-        Ok((action, lang)) => (run(action, lang), lang),
+        Ok((action, lang, shell_owner)) => (run(action, lang, shell_owner), lang),
         Err(error) => (Err(error), Language::English),
     };
     if let Err(error) = result {
@@ -275,7 +352,7 @@ mod tests {
         let path = r"C:\Share Folder\ação --receive.txt";
         let args = ["--lang", "pt-BR", "--send", path, "--theme", "system"];
         assert_eq!(arguments(args.into_iter().map(OsString::from)).unwrap(),
-            (Action::Send(PathBuf::from(path)), Language::Portuguese));
+            (Action::Send(PathBuf::from(path)), Language::Portuguese, None));
     }
 
     #[test]

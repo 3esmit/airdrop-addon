@@ -41,10 +41,25 @@ fn valid_transfer_id(id: &str) -> bool {
     })
 }
 
+#[cfg(test)]
 pub(super) fn ask(id: &str, name: &str, size: u64) -> Result<(String, Vec<u8>)> {
+    ask_items(id, &[super::batch::Item { name: name.to_owned(), directory: false, size: Some(size) }])
+}
+
+pub(super) fn ask_items(id: &str, items: &[super::batch::Item]) -> Result<(String, Vec<u8>)> {
     ensure!(id.len() == 12 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "invalid AirDrop sender ID");
-    ensure!(cpio::valid_name(name) && size <= cpio::MAX_FILE, "invalid AirDrop filename or size");
+    ensure!(!items.is_empty() && items.len() <= super::batch::MAX_ROOTS
+        && items.iter().all(|i| cpio::valid_name(&i.name) && i.size.is_some_and(|n| n <= cpio::MAX_FILE)),
+        "invalid AirDrop filename or size");
     let transfer_id = new_transfer_id()?;
+    let files: Vec<_> = items.iter().map(|item| json!({
+        "FileIsDirectory": item.directory,
+        "FileName": item.name,
+        "FileSize": item.size,
+        "FileType": if item.directory { "public.folder" } else { "public.data" },
+        "FileBomPath": format!("./{}", item.name),
+        "ShouldConvertMediaFormats": false
+    })).collect();
     let body = binary(json!({
         "BundleID": "com.rustyfiles.windows",
         "ConvertMediaFormats": false,
@@ -54,14 +69,7 @@ pub(super) fn ask(id: &str, name: &str, size: u64) -> Result<(String, Vec<u8>)> 
         "TransferID": {"id": transfer_id},
         "TransferType": {"files": {}},
         "Items": [],
-        "Files": [{
-            "FileIsDirectory": false,
-            "FileName": name,
-            "FileSize": size,
-            "FileType": "public.data",
-            "FileBomPath": format!("./{name}"),
-            "ShouldConvertMediaFormats": false
-        }]
+        "Files": files
     }))?;
     Ok((transfer_id, body))
 }
@@ -92,6 +100,7 @@ pub(super) struct Offer {
     pub archive_name: String,
     pub transfer_id: Option<String>,
     pub size: Option<u64>,
+    pub batch: Option<Vec<super::batch::Item>>,
 }
 
 pub(super) fn offer(data: &[u8]) -> Result<Offer> {
@@ -113,7 +122,7 @@ pub(super) fn offer(data: &[u8]) -> Result<Offer> {
         transfer_type: Option<TransferType>,
         #[serde(rename = "Items", default)]
         _items: [String; 0],
-        files: [File; 1],
+        files: Vec<File>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
@@ -123,12 +132,33 @@ pub(super) fn offer(data: &[u8]) -> Result<Offer> {
         file_bom_path: String,
         file_size: Option<u64>,
     }
-    let Ask { sender_computer_name, transfer_id, transfer_type, files: [file], .. } = parse(data)?;
+    let Ask { sender_computer_name, transfer_id, transfer_type, mut files, .. } = parse(data)?;
     // Legacy senders omit both transfer fields and may not know the file size.
     ensure!(transfer_id.is_some() == transfer_type.is_some(), "incomplete AirDrop transfer information");
     if let Some(id) = &transfer_id {
-        ensure!(valid_transfer_id(&id.id) && file.file_size.is_some(), "invalid AirDrop transfer ID or missing size");
+        ensure!(valid_transfer_id(&id.id) && files.iter().all(|file| file.file_size.is_some()), "invalid AirDrop transfer ID or missing size");
     }
+    ensure!(!files.is_empty() && files.len() <= super::batch::MAX_ROOTS, "invalid number of AirDrop items");
+    if files.len() > 1 || files[0].file_is_directory {
+        let mut names = std::collections::HashSet::new();
+        let mut total: u64 = 0;
+        let mut batch = Vec::new();
+        for file in files {
+            ensure!(cpio::valid_name(&file.file_name) && names.insert(super::batch::folded(&file.file_name)), "invalid batch item name");
+            ensure!(file.file_bom_path.strip_prefix("./") == Some(file.file_name.as_str()), "unexpected batch root path");
+            total = total.checked_add(file.file_size.unwrap_or(0)).ok_or_else(|| anyhow::anyhow!("AirDrop batch too large"))?;
+            ensure!(total <= cpio::MAX_FILE, "AirDrop batch too large");
+            batch.push(super::batch::Item { name: file.file_name, directory: file.file_is_directory, size: file.file_size });
+        }
+        let count = batch.len();
+        let name = batch.iter().take(5).map(|item| item.name.as_str()).collect::<Vec<_>>().join("\n");
+        let name = if count <= 5 { name } else { format!("{name}\n+{}", count - 5) };
+        return Ok(Offer {
+            device: device_name(sender_computer_name)?, name, archive_name: String::new(),
+            transfer_id: transfer_id.map(|t| t.id), size: None, batch: Some(batch),
+        });
+    }
+    let file = files.pop().unwrap();
     ensure!(!file.file_is_directory && cpio::valid_name(&file.file_name), "expected a single regular file");
     let archive_name = file.file_bom_path.strip_prefix("./").ok_or_else(|| anyhow::anyhow!("invalid AirDrop archive path"))?;
     ensure!(cpio::archive_path(archive_name)?.1 == file.file_name, "unexpected AirDrop archive path");
@@ -139,6 +169,7 @@ pub(super) fn offer(data: &[u8]) -> Result<Offer> {
         archive_name: archive_name.to_owned(),
         transfer_id: transfer_id.map(|t| t.id),
         size: file.file_size,
+        batch: None,
     })
 }
 
@@ -233,7 +264,7 @@ mod tests {
         assert!(receiver(&binary(json!({"ReceiverComputerName": "A\nB"}))?).is_err());
         let file = json!({"FileName": "ok", "FileBomPath": "./ok", "FileIsDirectory": false});
         for files in [json!([]), json!([file, file]),
-            json!([{"FileName": "folder", "FileBomPath": "./folder", "FileIsDirectory": true}]),
+            json!([{"FileName": "folder", "FileBomPath": "./another/folder", "FileIsDirectory": true}]),
             json!([{"FileName": "../bad", "FileBomPath": "./../bad", "FileIsDirectory": false}]),
             json!([{"FileName": "ok", "FileBomPath": "./other", "FileIsDirectory": false}]),
             json!([{"FileName": "a\u{202e}txt", "FileBomPath": "./a\u{202e}txt", "FileIsDirectory": false}])] {

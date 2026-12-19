@@ -13,11 +13,15 @@ pub(crate) fn provider() -> Arc<CryptoProvider> {
 }
 
 #[derive(Debug)]
-pub(crate) struct AnyCert(WebPkiSupportedAlgorithms);
+pub(crate) struct AnyCert(WebPkiSupportedAlgorithms, bool);
 
 impl AnyCert {
     pub(crate) fn new() -> AnyCert {
-        AnyCert(provider().signature_verification_algorithms)
+        AnyCert(provider().signature_verification_algorithms, true)
+    }
+
+    pub(crate) fn optional_client() -> AnyCert {
+        AnyCert(provider().signature_verification_algorithms, false)
     }
 }
 
@@ -53,7 +57,7 @@ impl ClientCertVerifier for AnyCert {
         self.0.supported_schemes()
     }
     fn client_auth_mandatory(&self) -> bool {
-        true
+        self.1
     }
 }
 

@@ -6,9 +6,9 @@ use std::io::{self, Read, Seek, Write};
 use anyhow::{Result, ensure};
 
 pub(super) const MAX_FILE: u64 = 512 * 1024 * 1024;
-const MAX_SIDECAR: u64 = 1024 * 1024;
+pub(super) const MAX_SIDECAR: u64 = 1024 * 1024;
 const MAX_PADDING: usize = 64 * 1024;
-const TRAILER: &str = "TRAILER!!!";
+pub(super) const TRAILER: &str = "TRAILER!!!";
 
 /// A line break or a change of text direction could disguise an extension in the offer.
 pub(super) fn display_control(c: char) -> bool {
@@ -36,26 +36,32 @@ pub(super) fn archive_path(path: &str) -> Result<(Option<&str>, &str)> {
     Ok((folder, name))
 }
 
-fn read_header(input: &mut impl Read, folder: Option<&str>) -> Result<(String, u64)> {
+pub(super) fn raw_header(input: &mut impl Read, max_name: usize) -> Result<(String, u64, u32, u32)> {
     let mut header = [0; 76];
     input.read_exact(&mut header)?;
     ensure!(header.starts_with(b"070707") && header.iter().all(|b| matches!(b, b'0'..=b'7')), "invalid odc header");
     let h = std::str::from_utf8(&header)?;
     let len = usize::from_str_radix(&h[59..65], 8)?;
     let size = u64::from_str_radix(&h[65..], 8)?;
-    // Two UTF-8 components plus "./", a separator, AppleDouble prefix and NUL.
-    ensure!((2..=2 * 255 * 3 + 6).contains(&len) && size <= MAX_FILE, "invalid cpio name or file size");
+    ensure!((2..=max_name).contains(&len) && size <= MAX_FILE, "invalid cpio name or file size");
     let mut path = vec![0; len];
     input.read_exact(&mut path)?;
     ensure!(path.pop() == Some(0), "unterminated cpio name");
     let path = String::from_utf8(path)?;
     let mode = u32::from_str_radix(&h[18..24], 8)?;
+    let nlink = u32::from_str_radix(&h[36..42], 8)?;
+    Ok((path, size, mode, nlink))
+}
+
+fn read_header(input: &mut impl Read, folder: Option<&str>) -> Result<(String, u64)> {
+    // Two UTF-8 components plus "./", a separator, AppleDouble prefix and NUL.
+    let (path, size, mode, nlink) = raw_header(input, 2 * 255 * 3 + 6)?;
     match path.as_str() {
         p if p == "." || folder.is_some_and(|f| p.strip_prefix("./") == Some(f)) => {
             ensure!((0o040000..=0o047777).contains(&mode) && size == 0, "invalid cpio directory");
         }
         TRAILER => ensure!(mode == 0 && size == 0, "invalid cpio trailer"),
-        _ => ensure!((0o100000..=0o107777).contains(&mode) && &h[36..42] == "000001", "expected a regular file without links"),
+        _ => ensure!((0o100000..=0o107777).contains(&mode) && nlink == 1, "expected a regular file without links"),
     }
     Ok((path, size))
 }
@@ -94,6 +100,10 @@ pub(super) fn unpack_entries(mut input: impl Read, archive_name: &str, expected_
 pub(super) fn unpack(mut input: impl Read, archive_name: &str, expected_size: Option<u64>, output: impl Write) -> Result<()> {
     unpack_entries(&mut input, archive_name, expected_size, output)?;
     // Read to EOF so the gzip reader checks its checksum. Only final block padding can follow the trailer.
+    check_padding(input)
+}
+
+pub(super) fn check_padding(input: impl Read) -> Result<()> {
     let mut padding = Vec::new();
     input.take(MAX_PADDING as u64 + 1).read_to_end(&mut padding)?;
     ensure!(padding.len() <= MAX_PADDING && padding.iter().all(|&b| b == 0), "extra data after the cpio archive");
@@ -106,6 +116,10 @@ fn write_header(out: &mut impl Write, path: &str, mtime: u64, size: u64) -> io::
         TRAILER => (0, 0),
         _ => (1, 0o100644),
     };
+    write_entry(out, path, ino, mode, mtime, size)
+}
+
+pub(super) fn write_entry(out: &mut impl Write, path: &str, ino: u32, mode: u32, mtime: u64, size: u64) -> io::Result<()> {
     write!(out, "070707000000{ino:06o}{mode:06o}000000000000000001000000{mtime:011o}{:06o}{size:011o}{path}\0", path.len() + 1)
 }
 

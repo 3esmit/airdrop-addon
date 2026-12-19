@@ -1,4 +1,63 @@
 use super::*;
+use std::net::Ipv6Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[test]
+fn grouped_files_arrive_and_offer_carries_the_authenticated_sender_identity() -> Result<()> {
+    let source = tempfile::tempdir()?;
+    let destination = tempfile::tempdir()?;
+    let file = source.path().join("note.txt");
+    let directory = source.path().join("férias");
+    std::fs::create_dir(&directory)?;
+    std::fs::write(&file, b"note")?;
+    std::fs::write(directory.join("photo.txt"), b"photo")?;
+    let listener = TcpListener::bind("[::1]:0")?;
+    let SocketAddr::V6(address) = listener.local_addr()? else { unreachable!() };
+    let sender = Identity::generate()?;
+    let expected = sender.fingerprint();
+    let (_, config) = server_for(&Identity::generate()?, true)?;
+    std::thread::scope(|scope| -> Result<()> {
+        let receive = scope.spawn(|| listen_until(&listener, config, destination.path(),
+            Instant::now() + Duration::from_secs(10), || true, || Ok(()),
+            |_, _, fingerprint| fingerprint == Some(expected.as_str()), |_| Ok(())));
+        assert!(send_with(
+            SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+            || Ok(vec![address]), &[file, directory], &sender,
+            |names| (names == ["RustyFiles"]).then_some(0),
+        )?);
+        let saved = receive.join().unwrap()?.context("group was not received")?;
+        assert_eq!(std::fs::read(saved.join("note.txt"))?, b"note");
+        assert_eq!(std::fs::read(saved.join("férias/photo.txt"))?, b"photo");
+        Ok(())
+    })
+}
+
+#[test]
+fn an_offer_cannot_start_upload_after_a_receive_session_is_stopped() -> Result<()> {
+    let source = tempfile::tempdir()?;
+    let destination = tempfile::tempdir()?;
+    let file = source.path().join("sample.txt");
+    std::fs::write(&file, b"sample")?;
+    let listener = TcpListener::bind("[::1]:0")?;
+    let SocketAddr::V6(address) = listener.local_addr()? else { unreachable!() };
+    let (_, config) = server()?;
+    let active = AtomicBool::new(true);
+    std::thread::scope(|scope| -> Result<()> {
+        let receive = scope.spawn(|| listen_until(&listener, config, destination.path(),
+            Instant::now() + Duration::from_secs(10), || active.load(Ordering::Acquire), || Ok(()),
+            |_, _, presented| {
+                assert!(presented.is_none());
+                active.store(false, Ordering::Release);
+                true
+            }, |_| Ok(())));
+        let sent = send_to(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+            || Ok(vec![address]), &file, |_| Some(0));
+        assert!(sent.is_err());
+        assert!(receive.join().unwrap()?.is_none());
+        assert_eq!(std::fs::read_dir(destination.path())?.count(), 0);
+        Ok(())
+    })
+}
 
 // Exercise both HTTPS endpoints over IPv6 loopback. No multicast, adapter or phone is involved.
 fn pair(accept: bool, collision: bool, fail_mark: bool) -> Result<()> {
@@ -18,7 +77,7 @@ fn pair(accept: bool, collision: bool, fail_mark: bool) -> Result<()> {
     let SocketAddr::V6(addr) = listener.local_addr()? else { unreachable!() };
     let (_, config) = server()?;
     let mut asked = false;
-    let mut marked = false;
+    let marked = AtomicBool::new(false);
     let (sent, saved) = std::thread::scope(|scope| {
         let handle = scope.spawn(|| listen(listener, config, destination.path(), || Ok(()), |peer, file| {
             assert_eq!((peer, file), ("RustyFiles", name));
@@ -26,7 +85,7 @@ fn pair(accept: bool, collision: bool, fail_mark: bool) -> Result<()> {
             accept
         }, |tmp| {
             assert_eq!(std::fs::read(tmp)?, bytes);
-            marked = true;
+            marked.store(true, Ordering::Relaxed);
             ensure!(!fail_mark, "Cannot mark the download");
             Ok(())
         }));
@@ -37,7 +96,7 @@ fn pair(accept: bool, collision: bool, fail_mark: bool) -> Result<()> {
         (sent, handle.join().unwrap())
     });
     assert!(asked);
-    assert_eq!(marked, accept);
+    assert_eq!(marked.load(Ordering::Relaxed), accept);
     if fail_mark {
         assert!(sent.is_err() && saved.is_err() && !received.exists());
     } else if collision {
