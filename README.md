@@ -16,7 +16,7 @@ Send and receive files and folders using the built-in AirDrop picker on an iPhon
 4. With the bridge ready, select local files or folders and choose **Send via AirDrop (preview)…**, or right-click empty space in a local folder and choose **Receive via AirDrop (preview)…**. Opening a menu checks the local interface and installed add-on.
 5. Unlock the iPhone and choose **Everyone for 10 Minutes**. For iPhone → Windows, select **RustyFiles** in the iPhone's Share → AirDrop picker and accept the file on Windows.
 
-The preview supports files and folders, with up to 64 selected roots and 512 MiB of file data per transfer. A group is saved together in a new folder. The application marks received files as downloaded and gives duplicate destinations a new name. The app displays its controls in English, Portuguese and Turkish. Native dialogs use the Windows system theme.
+The preview supports files and folders, with up to 64 selected roots and 512 MiB of file data per transfer. It receives both `odc` and `newc` CPIO archives. A group is saved together in a new folder. The application marks received files as downloaded and gives duplicate destinations a new name. The app displays its controls in English, Portuguese and Turkish. Native dialogs use the Windows system theme.
 
 ## Receiving and trusted devices
 

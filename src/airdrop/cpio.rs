@@ -1,4 +1,4 @@
-//! One regular file in the portable ASCII (odc) format of cpio(5). The archive never chooses where to write.
+//! Portable ASCII CPIO for AirDrop. The archive never chooses where to write.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
@@ -36,26 +36,71 @@ pub(super) fn archive_path(path: &str) -> Result<(Option<&str>, &str)> {
     Ok((folder, name))
 }
 
-pub(super) fn raw_header(input: &mut impl Read, max_name: usize) -> Result<(String, u64, u32, u32)> {
-    let mut header = [0; 76];
-    input.read_exact(&mut header)?;
-    ensure!(header.starts_with(b"070707") && header.iter().all(|b| matches!(b, b'0'..=b'7')), "invalid odc header");
-    let h = std::str::from_utf8(&header)?;
-    let len = usize::from_str_radix(&h[59..65], 8)?;
-    let size = u64::from_str_radix(&h[65..], 8)?;
-    ensure!((2..=max_name).contains(&len) && size <= MAX_FILE, "invalid cpio name or file size");
-    let mut path = vec![0; len];
-    input.read_exact(&mut path)?;
-    ensure!(path.pop() == Some(0), "unterminated cpio name");
-    let path = String::from_utf8(path)?;
-    let mode = u32::from_str_radix(&h[18..24], 8)?;
-    let nlink = u32::from_str_radix(&h[36..42], 8)?;
-    Ok((path, size, mode, nlink))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format { Odc, Newc }
+
+#[derive(Default)]
+pub(super) struct HeaderReader {
+    format: Option<Format>,
+    data_padding: usize,
 }
 
-fn read_header(input: &mut impl Read, folder: Option<&str>) -> Result<(String, u64)> {
+fn padding_for(bytes: u64) -> usize { ((4 - bytes % 4) % 4) as usize }
+
+fn read_alignment(input: &mut impl Read, count: usize) -> Result<()> {
+    let mut padding = [0; 3];
+    input.read_exact(&mut padding[..count])?;
+    ensure!(padding.iter().all(|&byte| byte == 0), "invalid newc alignment padding");
+    Ok(())
+}
+
+impl HeaderReader {
+    /// Call after consuming exactly the preceding entry's declared data.
+    pub(super) fn read(&mut self, input: &mut impl Read, max_name: usize) -> Result<(String, u64, u32, u32)> {
+        read_alignment(input, self.data_padding)?;
+        let mut magic = [0; 6];
+        input.read_exact(&mut magic)?;
+        let format = match &magic {
+            b"070707" => Format::Odc,
+            b"070701" => Format::Newc,
+            _ => anyhow::bail!("unsupported cpio archive format"),
+        };
+        ensure!(self.format.is_none_or(|previous| previous == format), "mixed cpio archive formats");
+        self.format = Some(format);
+        let (len, size, mode, nlink) = match format {
+            Format::Odc => {
+                let mut header = [0; 70];
+                input.read_exact(&mut header)?;
+                ensure!(header.iter().all(|b| matches!(b, b'0'..=b'7')), "invalid odc header");
+                let h = std::str::from_utf8(&header)?;
+                (usize::from_str_radix(&h[53..59], 8)?, u64::from_str_radix(&h[59..], 8)?,
+                    u32::from_str_radix(&h[12..18], 8)?, u32::from_str_radix(&h[30..36], 8)?)
+            }
+            Format::Newc => {
+                let mut header = [0; 104];
+                input.read_exact(&mut header)?;
+                ensure!(header.iter().all(u8::is_ascii_hexdigit), "invalid newc header");
+                let h = std::str::from_utf8(&header)?;
+                let field = |index: usize| u32::from_str_radix(&h[index * 8..][..8], 16);
+                (field(11)? as usize, u64::from(field(6)?), field(1)?, field(4)?)
+            }
+        };
+        ensure!((2..=max_name).contains(&len) && size <= MAX_FILE, "invalid cpio name or file size");
+        let mut path = vec![0; len];
+        input.read_exact(&mut path)?;
+        ensure!(path.pop() == Some(0), "unterminated cpio name");
+        if format == Format::Newc {
+            // newc aligns both the pathname record and the file body to four bytes.
+            read_alignment(input, padding_for(110 + len as u64))?;
+            self.data_padding = padding_for(size);
+        }
+        Ok((String::from_utf8(path)?, size, mode, nlink))
+    }
+}
+
+fn read_header(reader: &mut HeaderReader, input: &mut impl Read, folder: Option<&str>) -> Result<(String, u64)> {
     // Two UTF-8 components plus "./", a separator, AppleDouble prefix and NUL.
-    let (path, size, mode, nlink) = raw_header(input, 2 * 255 * 3 + 6)?;
+    let (path, size, mode, nlink) = reader.read(input, 2 * 255 * 3 + 6)?;
     match path.as_str() {
         p if p == "." || folder.is_some_and(|f| p.strip_prefix("./") == Some(f)) => {
             ensure!((0o040000..=0o047777).contains(&mode) && size == 0, "invalid cpio directory");
@@ -68,13 +113,14 @@ fn read_header(input: &mut impl Read, folder: Option<&str>) -> Result<(String, u
 
 pub(super) fn unpack_entries(mut input: impl Read, archive_name: &str, expected_size: Option<u64>, mut output: impl Write) -> Result<()> {
     let (folder, name) = archive_path(archive_name)?;
-    let (mut path, mut size) = read_header(&mut input, folder)?;
+    let mut reader = HeaderReader::default();
+    let (mut path, mut size) = read_header(&mut reader, &mut input, folder)?;
     // Earlier AirDrop senders omit the root directory (UP-2a).
     if path == "." {
-        (path, size) = read_header(&mut input, folder)?;
+        (path, size) = read_header(&mut reader, &mut input, folder)?;
     }
     if folder.is_some_and(|f| path.strip_prefix("./") == Some(f)) {
-        (path, size) = read_header(&mut input, None)?;
+        (path, size) = read_header(&mut reader, &mut input, None)?;
     }
     let mut got_file = false;
     let mut got_sidecar = false;
@@ -91,7 +137,7 @@ pub(super) fn unpack_entries(mut input: impl Read, archive_name: &str, expected_
             ensure!(io::copy(&mut input.by_ref().take(size), &mut io::sink())? == size, "incomplete cpio metadata");
             got_sidecar = true;
         }
-        (path, size) = read_header(&mut input, None)?;
+        (path, size) = read_header(&mut reader, &mut input, None)?;
     }
     ensure!(got_file, "missing offered file");
     Ok(())
@@ -141,6 +187,37 @@ pub(super) fn pack(mut output: impl Write, name: &str, file: &mut File) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NEWC_FILE: &[u8] = include_bytes!("fixtures/libarchive-newc-file.cpio");
+
+    #[test]
+    fn reads_a_newc_archive_from_libarchive() -> Result<()> {
+        let mut file = Vec::new();
+        unpack(NEWC_FILE, "sample.txt", Some(5), &mut file)?;
+        assert_eq!(file, b"apple");
+        Ok(())
+    }
+
+    #[test]
+    fn newc_checks_padding_and_retains_the_regular_file_rules() {
+        // The fixture has a 13-byte pathname field, then five bytes of file data.
+        let mut changed = NEWC_FILE.to_vec();
+        assert_eq!(&changed[124..129], b"apple");
+        changed[123] = 1;
+        let mut output = Vec::new();
+        assert!(unpack(changed.as_slice(), "sample.txt", Some(5), &mut output).is_err());
+        assert!(output.is_empty());
+        changed.copy_from_slice(NEWC_FILE);
+        changed[129] = 1;
+        assert!(unpack(changed.as_slice(), "sample.txt", Some(5), &mut output).is_err());
+        changed.copy_from_slice(NEWC_FILE);
+        changed[132..138].copy_from_slice(b"070707");
+        assert!(unpack(changed.as_slice(), "sample.txt", Some(5), io::sink()).is_err());
+        changed.copy_from_slice(NEWC_FILE);
+        changed[45] = b'2';
+        assert!(unpack(changed.as_slice(), "sample.txt", Some(5), io::sink()).is_err());
+        assert!(unpack(NEWC_FILE, "another.txt", Some(5), io::sink()).is_err());
+    }
 
     const ROOT: &[u8] = b"0707070000000000020407550000000000000000010000000000000000000000200000000000.\0";
     const FILE: &[u8] = b"0707070000010003771006000005010000240000010000001451234567000000600000000003a.txt\0abc";

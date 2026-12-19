@@ -218,11 +218,6 @@ async fn outgoing_connections_stay_on_the_selected_link() -> Result<()> {
 #[test]
 fn upload_needs_the_approved_id_but_not_the_last_http_chunk() -> Result<()> {
     const ID: &str = "56C9AA4E-66DE-4836-8150-E42D2CBA40C9";
-    let mut body = Vec::new();
-    plist::to_writer_binary(&mut body, &serde_json::json!({
-        "SenderComputerName": "Phone", "TransferID": {"id": ID}, "TransferType": {"files": {}},
-        "Files": [{"FileName":"a.txt", "FileSize":3, "FileIsDirectory":false, "FileBomPath":"./a.txt"}]
-    }))?;
     let file = b"0707070000010003771006000005010000240000010000001451234567000000600000000003a.txt\0abc";
     let trailer = b"0707070000000000000000000000000000000000010000000000000000000001300000000000TRAILER!!!\0";
     let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -236,18 +231,27 @@ fn upload_needs_the_approved_id_but_not_the_last_http_chunk() -> Result<()> {
     dvzip.extend_from_slice(&compressed);
     dvzip.extend_from_slice(&(0x8000_0000 | trailer.len() as u32).to_be_bytes());
     dvzip.extend_from_slice(trailer);
-    for (id, mime, archive) in [
-        (ID, "application/x-cpio", &archive),
-        (ID, "application/x-dvzip", &dvzip),
-        ("89F95D26-FD3F-47D4-873B-CA883EB4748E", "application/x-cpio", &archive),
+    let newc = include_bytes!("fixtures/libarchive-newc-file.cpio");
+    let mut newc_dvzip = (0x8000_0000 | newc.len() as u32).to_be_bytes().to_vec();
+    newc_dvzip.extend_from_slice(newc);
+    for (id, mime, archive, filename, contents) in [
+        (ID, "application/x-cpio", &archive, "a.txt", &b"abc"[..]),
+        (ID, "application/x-dvzip", &dvzip, "a.txt", &b"abc"[..]),
+        (ID, "application/x-dvzip", &newc_dvzip, "sample.txt", &b"apple"[..]),
+        ("89F95D26-FD3F-47D4-873B-CA883EB4748E", "application/x-cpio", &archive, "a.txt", &b"abc"[..]),
     ] {
+        let mut body = Vec::new();
+        plist::to_writer_binary(&mut body, &serde_json::json!({
+            "SenderComputerName": "Phone", "TransferID": {"id": ID}, "TransferType": {"files": {}},
+            "Files": [{"FileName":filename, "FileSize":contents.len(), "FileIsDirectory":false, "FileBomPath":format!("./{filename}")}]
+        }))?;
         let folder = tempfile::tempdir()?;
         let listener = TcpListener::bind("[::1]:0")?;
         let addr = listener.local_addr()?;
         let (_, config) = server()?;
         let path = folder.path().to_owned();
         let receiver = std::thread::spawn(move || listen(listener, config, &path, || Ok(()), |peer, name| {
-            (peer, name) == ("Phone", "a.txt")
+            (peer, name) == ("Phone", filename)
         }, |_| Ok(())));
         let client = ClientConfig::builder_with_provider(crate::tls::provider())
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -291,7 +295,7 @@ fn upload_needs_the_approved_id_but_not_the_last_http_chunk() -> Result<()> {
             wire.get_mut().flush()?;
             wire.get_mut().sock.shutdown(Shutdown::Write)?;
             assert!(wire.fill_buf()?.is_empty());
-            assert_eq!(std::fs::read(receiver.join().unwrap()?.unwrap())?, b"abc");
+            assert_eq!(std::fs::read(receiver.join().unwrap()?.unwrap())?, contents);
         } else {
             assert!(head.line.contains("403 Forbidden"));
             assert!(receiver.join().unwrap().is_err());

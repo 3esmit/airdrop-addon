@@ -113,8 +113,9 @@ pub(super) fn extract(
     let mut total = 0u64;
     let mut files = 0u64;
     let mut did_root = false;
+    let mut reader = cpio::HeaderReader::default();
     loop {
-        let (name, size, mode, links) = cpio::raw_header(&mut input, MAX_NAME)?;
+        let (name, size, mode, links) = reader.read(&mut input, MAX_NAME)?;
         if name == TRAILER {
             ensure!(size == 0 && mode == 0, "Invalid AirDrop archive trailer");
             break;
@@ -190,6 +191,27 @@ pub(super) fn publish(stage: &TempDir, folder: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_newc_files_and_nested_folders_from_libarchive() -> Result<()> {
+        let target = tempfile::tempdir()?;
+        let stage = tempfile::tempdir_in(target.path())?;
+        let offered = [
+            Item { name: "notes.txt".into(), directory: false, size: Some(5) },
+            Item { name: "photos".into(), directory: true, size: Some(10) },
+        ];
+        let archive: &[u8] = include_bytes!("fixtures/libarchive-newc-batch.cpio");
+        let marked = std::cell::Cell::new(0);
+        extract(archive, &offered, &stage, &|_| {
+            marked.set(marked.get() + 1);
+            Ok(())
+        })?;
+        let saved = publish(&stage, target.path())?;
+        assert_eq!(fs::read(saved.join("notes.txt"))?, b"notes");
+        assert_eq!(fs::read(saved.join("photos/photo.txt"))?, b"photo data");
+        assert_eq!(marked.get(), 2);
+        Ok(())
+    }
 
     #[test]
     fn a_group_preserves_folder_contents_and_never_merges_into_an_existing_folder() -> Result<()> {
